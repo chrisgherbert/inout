@@ -19,30 +19,36 @@ struct EmptyToolView: View {
 }
 
 struct WindowAccessor: NSViewRepresentable {
-    let onResolve: (NSWindow) -> Void
+    let onResolve: (NSWindow?) -> Void
 
-    final class Coordinator {
-        var lastResolvedWindowID: ObjectIdentifier?
-    }
+    final class WindowTrackingView: NSView {
+        var onResolve: ((NSWindow?) -> Void)?
+        private weak var resolvedWindow: NSWindow?
+        private var updateScheduled = false
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeNSView(context: Context) -> NSView {
-        NSView()
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async {
-            guard let window = nsView.window else { return }
-            let windowID = ObjectIdentifier(window)
-            if context.coordinator.lastResolvedWindowID == windowID {
-                return
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard !updateScheduled else { return }
+            updateScheduled = true
+            // Deliver the change outside SwiftUI's view update.
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                updateScheduled = false
+                guard resolvedWindow !== window else { return }
+                resolvedWindow = window
+                onResolve?(window)
             }
-            context.coordinator.lastResolvedWindowID = windowID
-            onResolve(window)
         }
+    }
+
+    func makeNSView(context: Context) -> WindowTrackingView {
+        let view = WindowTrackingView()
+        view.onResolve = onResolve
+        return view
+    }
+
+    func updateNSView(_ nsView: WindowTrackingView, context: Context) {
+        nsView.onResolve = onResolve
     }
 }
 

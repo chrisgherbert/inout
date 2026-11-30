@@ -9,6 +9,65 @@ import Combine
 import UserNotifications
 
 @MainActor
+final class ClipWindowEventRouter: NSObject {
+    static let shared = ClipWindowEventRouter()
+
+    private struct Handlers {
+        let owner: ObjectIdentifier
+        let handleEvent: (NSEvent) -> NSEvent?
+        let didBecomeKey: () -> Void
+    }
+
+    private var handlersByWindow: [ObjectIdentifier: Handlers] = [:]
+    private var monitor: Any?
+
+    private override init() {
+        super.init()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(windowDidBecomeKey(_:)), name: NSWindow.didBecomeKeyNotification, object: nil
+        )
+    }
+
+    func register(
+        window: NSWindow,
+        owner: ObjectIdentifier,
+        handleEvent: @escaping (NSEvent) -> NSEvent?,
+        didBecomeKey: @escaping () -> Void
+    ) {
+        handlersByWindow[ObjectIdentifier(window)] = Handlers(
+            owner: owner, handleEvent: handleEvent, didBecomeKey: didBecomeKey
+        )
+        if window.isKeyWindow {
+            didBecomeKey()
+        }
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.keyDown, .flagsChanged, .scrollWheel, .leftMouseDown, .otherMouseDown, .otherMouseDragged, .otherMouseUp]
+        ) { [weak self] event in
+            guard let self,
+                  let window = NSApp.keyWindow,
+                  event.window == nil || event.window === window,
+                  let handlers = handlersByWindow[ObjectIdentifier(window)] else { return event }
+            return handlers.handleEvent(event)
+        }
+    }
+
+    func unregister(windowID: ObjectIdentifier, owner: ObjectIdentifier) {
+        guard handlersByWindow[windowID]?.owner == owner else { return }
+        handlersByWindow.removeValue(forKey: windowID)
+        if handlersByWindow.isEmpty, let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+    }
+
+    @objc private func windowDidBecomeKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        handlersByWindow[ObjectIdentifier(window)]?.didBecomeKey()
+    }
+}
+
+@MainActor
 private final class ClipToolRuntimeState: ObservableObject {
     let transcriptPlaybackPresentation = ClipTranscriptPlaybackPresentation()
     let audioMeterPresentation = AudioMeterPresentation()
@@ -19,11 +78,6 @@ private final class ClipToolRuntimeState: ObservableObject {
     var thumbnailStripDebounceTask: Task<Void, Never>?
     var thumbnailStripPrewarmTask: Task<Void, Never>?
     var thumbnailStripRetryTask: Task<Void, Never>?
-    var keyMonitor: Any?
-    var flagsMonitor: Any?
-    var scrollMonitor: Any?
-    var mouseDownMonitor: Any?
-    var middleMousePanMonitor: Any?
     var manualViewportPanTask: Task<Void, Never>?
     var manualViewportPanTargetStartSeconds: Double?
     var manualViewportPanResponseFactor: Double = 0.38
@@ -45,6 +99,8 @@ private final class ClipToolRuntimeState: ObservableObject {
     var timelinePointerSeconds: Double?
     weak var waveformHostView: WaveformRasterHostView?
     weak var clipWindow: NSWindow?
+    var registeredWindowID: ObjectIdentifier?
+    var isClipVisible = false
     var playerTimeObserverToken: Any?
     var selectionPlaybackBoundaryObserverToken: Any?
     var lastPlaybackUIUpdateTimestamp: CFTimeInterval = 0
@@ -1965,248 +2021,226 @@ struct ClipToolView: View {
         min(totalDurationSeconds, visibleStartSeconds + zoomedWindowDuration)
     }
 
-    private func installKeyMonitor() {
-        guard runtime.keyMonitor == nil else { return }
-        runtime.keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
-            guard runtime.clipWindow?.isKeyWindow == true else { return event }
+    private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+        let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        let rawChars = event.characters ?? ""
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let hasDisallowedModifier = flags.contains(.command) || flags.contains(.option) || flags.contains(.control)
 
-            let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
-            let rawChars = event.characters ?? ""
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            let hasDisallowedModifier = flags.contains(.command) || flags.contains(.option) || flags.contains(.control)
-
-            if flags.contains(.command) && flags.contains(.option) && !flags.contains(.control) && !flags.contains(.shift) {
-                if chars == "s",
-                   sourcePresentation.sourceURL != nil,
-                   sourcePresentation.hasVideoTrack {
-                    model.captureFrame(at: effectivePlayheadSeconds())
-                    return nil
-                }
-            }
-
-            if NSApp.keyWindow?.firstResponder is NSTextView {
-                return event
-            }
-
-            if flags.contains(.control) && !flags.contains(.command) && !flags.contains(.option) && !flags.contains(.shift) {
-                if event.keyCode == 49 {
-                    playSelectionOnly()
-                    return nil
-                }
-            }
-
-            if flags.isDisjoint(with: [.command, .option, .control, .shift]) {
-                if rawChars == " " {
-                    togglePlayback()
-                    return nil
-                }
-                if chars == "=" || chars == "+" {
-                    adjustTimelineZoom(by: 1)
-                    return nil
-                }
-                if chars == "-" || chars == "_" {
-                    adjustTimelineZoom(by: -1)
-                    return nil
-                }
-                if chars == "k" {
-                    pausePlayback()
-                    return nil
-                }
-                if chars == "l" {
-                    shuttleForward()
-                    return nil
-                }
-                if chars == "j" {
-                    shuttleBackward()
-                    return nil
-                }
-            }
-
-            if flags.contains(.command) && !flags.contains(.option) && !flags.contains(.control) {
-                if event.specialKey == .leftArrow {
-                    seekPlayerAnimatedFromKeyboard(to: 0)
-                    return nil
-                }
-                if event.specialKey == .rightArrow {
-                    seekPlayerAnimatedFromKeyboard(to: totalDurationSeconds)
-                    return nil
-                }
-                if chars == "=" || chars == "+" {
-                    adjustTimelineZoom(by: 1)
-                    return nil
-                }
-                if chars == "-" || chars == "_" {
-                    adjustTimelineZoom(by: -1)
-                    return nil
-                }
-                if chars == "0" {
-                    resetTimelineZoom()
-                    return nil
-                }
-                if chars == "a" {
-                    model.resetClipRange(undoManager: undoManager)
-                    return nil
-                }
-            }
-
-            if flags.contains(.option) && !flags.contains(.command) && !flags.contains(.control) && !flags.contains(.shift) {
-                if event.specialKey == .leftArrow {
-                    panViewportByKeyboard(towardLaterTime: false)
-                    return nil
-                }
-                if event.specialKey == .rightArrow {
-                    panViewportByKeyboard(towardLaterTime: true)
-                    return nil
-                }
-            }
-
-            if flags.contains(.option) && flags.contains(.shift) && !flags.contains(.command) && !flags.contains(.control) {
-                let fps = max(1.0, sourcePresentation.sourceInfo?.frameRate ?? 30.0)
-                let hundredFrames = 100.0 / fps
-                if event.specialKey == .leftArrow {
-                    seekPlayerAnimatedFromKeyboard(to: playheadSeconds - hundredFrames)
-                    return nil
-                }
-                if event.specialKey == .rightArrow {
-                    seekPlayerAnimatedFromKeyboard(to: playheadSeconds + hundredFrames)
-                    return nil
-                }
-            }
-
-            if !hasDisallowedModifier && !flags.contains(.shift) {
-                if event.specialKey == .home {
-                    seekPlayerAnimatedFromKeyboard(to: 0)
-                    return nil
-                }
-                if event.specialKey == .end {
-                    seekPlayerAnimatedFromKeyboard(to: totalDurationSeconds)
-                    return nil
-                }
-                let fps = max(1.0, sourcePresentation.sourceInfo?.frameRate ?? 30.0)
-                let oneFrame = 1.0 / fps
-                if event.specialKey == .leftArrow {
-                    seekPlayer(to: playheadSeconds - oneFrame)
-                    return nil
-                }
-                if event.specialKey == .rightArrow {
-                    seekPlayer(to: playheadSeconds + oneFrame)
-                    return nil
-                }
-                if event.specialKey == .upArrow {
-                    navigateToMarker(previous: true)
-                    return nil
-                }
-                if event.specialKey == .downArrow {
-                    navigateToMarker(previous: false)
-                    return nil
-                }
-                if event.keyCode == 51 || event.keyCode == 117 {
-                    if model.removeHighlightedTimelineMarker(undoManager: undoManager) {
-                        model.uiMessage = "Marker deleted"
-                    }
-                    return nil
-                }
-            }
-
-            if flags.isDisjoint(with: [.command, .option, .control]) && !flags.contains(.shift) {
-                if chars == "i" {
-                    model.setClipStart(effectivePlayheadSeconds(), undoManager: undoManager)
-                    return nil
-                }
-                if chars == "o" {
-                    model.setClipEnd(effectivePlayheadSeconds(), undoManager: undoManager)
-                    return nil
-                }
-                if chars == "x" {
-                    model.resetClipRange(undoManager: undoManager)
-                    seekPlayer(to: clip.clipStartSeconds)
-                    return nil
-                }
-                if chars == "m" {
-                    model.addTimelineMarker(at: effectivePlayheadSeconds(), undoManager: undoManager)
-                    return nil
-                }
-            }
-
-            let hasShift = flags.contains(.shift)
-            guard hasShift && !hasDisallowedModifier else { return event }
-
-            let fps = max(1.0, sourcePresentation.sourceInfo?.frameRate ?? 30.0)
-            let tenFrames = 10.0 / fps
-
-            if event.specialKey == .leftArrow {
-                seekPlayerAnimatedFromKeyboard(to: playheadSeconds - tenFrames)
+        if flags.contains(.command) && flags.contains(.option) && !flags.contains(.control) && !flags.contains(.shift) {
+            if chars == "s",
+               sourcePresentation.sourceURL != nil,
+               sourcePresentation.hasVideoTrack {
+                model.captureFrame(at: effectivePlayheadSeconds())
                 return nil
             }
+        }
 
-            if event.specialKey == .rightArrow {
-                seekPlayerAnimatedFromKeyboard(to: playheadSeconds + tenFrames)
-                return nil
-            }
-
+        if NSApp.keyWindow?.firstResponder is NSTextView {
             return event
         }
-    }
 
-    private func installScrollMonitor() {
-        guard runtime.scrollMonitor == nil else { return }
-        runtime.scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel]) { event in
-            guard runtime.clipWindow?.isKeyWindow == true else { return event }
-            guard runtime.isTimelineHovered, timelineZoom > 1 else { return event }
-
-            let dx = event.scrollingDeltaX
-            let dy = event.scrollingDeltaY
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            let usesHorizontalModifier = flags.contains(.shift) || flags.contains(.command)
-
-            let sourceDelta: CGFloat
-            if abs(dx) >= 0.1 {
-                sourceDelta = dx
-            } else if usesHorizontalModifier && abs(dy) >= 0.1 {
-                sourceDelta = dy
-            } else {
-                return event
-            }
-
-            // Match typical app behavior more closely:
-            // precise devices already report point-like deltas, while wheel mice report line steps.
-            let panPoints = event.hasPreciseScrollingDeltas ? sourceDelta : (sourceDelta * 14.0)
-
-            // Ignore tiny jitter deltas to reduce needless redraw churn.
-            if abs(panPoints) < (event.hasPreciseScrollingDeltas ? 0.45 : 1.0) {
+        if flags.contains(.control) && !flags.contains(.command) && !flags.contains(.option) && !flags.contains(.shift) {
+            if event.keyCode == 49 {
+                playSelectionOnly()
                 return nil
             }
+        }
 
-            panViewport(byPoints: panPoints, smoothly: true, responseFactor: 0.48)
+        if flags.isDisjoint(with: [.command, .option, .control, .shift]) {
+            if rawChars == " " {
+                togglePlayback()
+                return nil
+            }
+            if chars == "=" || chars == "+" {
+                adjustTimelineZoom(by: 1)
+                return nil
+            }
+            if chars == "-" || chars == "_" {
+                adjustTimelineZoom(by: -1)
+                return nil
+            }
+            if chars == "k" {
+                pausePlayback()
+                return nil
+            }
+            if chars == "l" {
+                shuttleForward()
+                return nil
+            }
+            if chars == "j" {
+                shuttleBackward()
+                return nil
+            }
+        }
+
+        if flags.contains(.command) && !flags.contains(.option) && !flags.contains(.control) {
+            if event.specialKey == .leftArrow {
+                seekPlayerAnimatedFromKeyboard(to: 0)
+                return nil
+            }
+            if event.specialKey == .rightArrow {
+                seekPlayerAnimatedFromKeyboard(to: totalDurationSeconds)
+                return nil
+            }
+            if chars == "=" || chars == "+" {
+                adjustTimelineZoom(by: 1)
+                return nil
+            }
+            if chars == "-" || chars == "_" {
+                adjustTimelineZoom(by: -1)
+                return nil
+            }
+            if chars == "0" {
+                resetTimelineZoom()
+                return nil
+            }
+            if chars == "a" {
+                model.resetClipRange(undoManager: undoManager)
+                return nil
+            }
+        }
+
+        if flags.contains(.option) && !flags.contains(.command) && !flags.contains(.control) && !flags.contains(.shift) {
+            if event.specialKey == .leftArrow {
+                panViewportByKeyboard(towardLaterTime: false)
+                return nil
+            }
+            if event.specialKey == .rightArrow {
+                panViewportByKeyboard(towardLaterTime: true)
+                return nil
+            }
+        }
+
+        if flags.contains(.option) && flags.contains(.shift) && !flags.contains(.command) && !flags.contains(.control) {
+            let fps = max(1.0, sourcePresentation.sourceInfo?.frameRate ?? 30.0)
+            let hundredFrames = 100.0 / fps
+            if event.specialKey == .leftArrow {
+                seekPlayerAnimatedFromKeyboard(to: playheadSeconds - hundredFrames)
+                return nil
+            }
+            if event.specialKey == .rightArrow {
+                seekPlayerAnimatedFromKeyboard(to: playheadSeconds + hundredFrames)
+                return nil
+            }
+        }
+
+        if !hasDisallowedModifier && !flags.contains(.shift) {
+            if event.specialKey == .home {
+                seekPlayerAnimatedFromKeyboard(to: 0)
+                return nil
+            }
+            if event.specialKey == .end {
+                seekPlayerAnimatedFromKeyboard(to: totalDurationSeconds)
+                return nil
+            }
+            let fps = max(1.0, sourcePresentation.sourceInfo?.frameRate ?? 30.0)
+            let oneFrame = 1.0 / fps
+            if event.specialKey == .leftArrow {
+                seekPlayer(to: playheadSeconds - oneFrame)
+                return nil
+            }
+            if event.specialKey == .rightArrow {
+                seekPlayer(to: playheadSeconds + oneFrame)
+                return nil
+            }
+            if event.specialKey == .upArrow {
+                navigateToMarker(previous: true)
+                return nil
+            }
+            if event.specialKey == .downArrow {
+                navigateToMarker(previous: false)
+                return nil
+            }
+            if event.keyCode == 51 || event.keyCode == 117 {
+                if model.removeHighlightedTimelineMarker(undoManager: undoManager) {
+                    model.uiMessage = "Marker deleted"
+                }
+                return nil
+            }
+        }
+
+        if flags.isDisjoint(with: [.command, .option, .control]) && !flags.contains(.shift) {
+            if chars == "i" {
+                model.setClipStart(effectivePlayheadSeconds(), undoManager: undoManager)
+                return nil
+            }
+            if chars == "o" {
+                model.setClipEnd(effectivePlayheadSeconds(), undoManager: undoManager)
+                return nil
+            }
+            if chars == "x" {
+                model.resetClipRange(undoManager: undoManager)
+                seekPlayer(to: clip.clipStartSeconds)
+                return nil
+            }
+            if chars == "m" {
+                model.addTimelineMarker(at: effectivePlayheadSeconds(), undoManager: undoManager)
+                return nil
+            }
+        }
+
+        let hasShift = flags.contains(.shift)
+        guard hasShift && !hasDisallowedModifier else { return event }
+
+        let fps = max(1.0, sourcePresentation.sourceInfo?.frameRate ?? 30.0)
+        let tenFrames = 10.0 / fps
+
+        if event.specialKey == .leftArrow {
+            seekPlayerAnimatedFromKeyboard(to: playheadSeconds - tenFrames)
             return nil
         }
+
+        if event.specialKey == .rightArrow {
+            seekPlayerAnimatedFromKeyboard(to: playheadSeconds + tenFrames)
+            return nil
+        }
+
+        return event
     }
 
-    private func installFlagsMonitor() {
-        guard runtime.flagsMonitor == nil else { return }
-        runtime.flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged]) { event in
-            guard runtime.clipWindow?.isKeyWindow == true else { return event }
-            isOptionKeyPressed = event.modifierFlags.contains(.option)
+    private func handleScrollWheel(_ event: NSEvent) -> NSEvent? {
+        guard runtime.isTimelineHovered, timelineZoom > 1 else { return event }
+
+        let dx = event.scrollingDeltaX
+        let dy = event.scrollingDeltaY
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let usesHorizontalModifier = flags.contains(.shift) || flags.contains(.command)
+
+        let sourceDelta: CGFloat
+        if abs(dx) >= 0.1 {
+            sourceDelta = dx
+        } else if usesHorizontalModifier && abs(dy) >= 0.1 {
+            sourceDelta = dy
+        } else {
             return event
         }
+
+        // Match typical app behavior more closely:
+        // precise devices already report point-like deltas, while wheel mice report line steps.
+        let panPoints = event.hasPreciseScrollingDeltas ? sourceDelta : (sourceDelta * 14.0)
+
+        // Ignore tiny jitter deltas to reduce needless redraw churn.
+        if abs(panPoints) < (event.hasPreciseScrollingDeltas ? 0.45 : 1.0) {
+            return nil
+        }
+
+        panViewport(byPoints: panPoints, smoothly: true, responseFactor: 0.48)
+        return nil
     }
 
-    private func installMouseDownMonitor() {
-        guard runtime.mouseDownMonitor == nil else { return }
-        runtime.mouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { event in
-            guard runtime.clipWindow?.isKeyWindow == true else { return event }
-            guard let window = NSApp.keyWindow else { return event }
-            guard window.firstResponder is NSTextView else { return event }
+    private func handleMouseDown(_ event: NSEvent) -> NSEvent? {
+        guard let window = NSApp.keyWindow else { return event }
+        guard window.firstResponder is NSTextView else { return event }
 
-            let clickPoint = window.contentView?.convert(event.locationInWindow, from: nil) ?? .zero
-            let hitView = window.contentView?.hitTest(clickPoint)
-            if isTextInputView(hitView) {
-                return event
-            }
-
-            dismissTimecodeFieldFocus()
+        let clickPoint = window.contentView?.convert(event.locationInWindow, from: nil) ?? .zero
+        let hitView = window.contentView?.hitTest(clickPoint)
+        if isTextInputView(hitView) {
             return event
         }
+
+        dismissTimecodeFieldFocus()
+        return event
     }
 
     private func updateTimelineCursor() {
@@ -2217,36 +2251,32 @@ struct ClipToolView: View {
         NSCursor.closedHand.set()
     }
 
-    private func installMiddleMousePanMonitor() {
-        guard runtime.middleMousePanMonitor == nil else { return }
-        runtime.middleMousePanMonitor = NSEvent.addLocalMonitorForEvents(matching: [.otherMouseDown, .otherMouseDragged, .otherMouseUp]) { event in
-            guard runtime.clipWindow?.isKeyWindow == true else { return event }
-            guard event.buttonNumber == 2 else { return event }
+    private func handleMiddleMouseEvent(_ event: NSEvent) -> NSEvent? {
+        guard event.buttonNumber == 2 else { return event }
 
-            switch event.type {
-            case .otherMouseDown:
-                guard runtime.isWaveformHovered, timelineZoom > 1 else { return event }
-                runtime.isMiddleMousePanning = true
-                runtime.middleMousePanLastWindowX = event.locationInWindow.x
-                updateTimelineCursor()
-                return nil
-            case .otherMouseDragged:
-                guard runtime.isMiddleMousePanning else { return event }
-                let currentX = event.locationInWindow.x
-                let lastX = runtime.middleMousePanLastWindowX ?? currentX
-                let deltaX = currentX - lastX
-                runtime.middleMousePanLastWindowX = currentX
-                panViewport(byPoints: deltaX, smoothly: true)
-                return nil
-            case .otherMouseUp:
-                guard runtime.isMiddleMousePanning else { return event }
-                runtime.isMiddleMousePanning = false
-                runtime.middleMousePanLastWindowX = nil
-                updateTimelineCursor()
-                return nil
-            default:
-                return event
-            }
+        switch event.type {
+        case .otherMouseDown:
+            guard runtime.isWaveformHovered, timelineZoom > 1 else { return event }
+            runtime.isMiddleMousePanning = true
+            runtime.middleMousePanLastWindowX = event.locationInWindow.x
+            updateTimelineCursor()
+            return nil
+        case .otherMouseDragged:
+            guard runtime.isMiddleMousePanning else { return event }
+            let currentX = event.locationInWindow.x
+            let lastX = runtime.middleMousePanLastWindowX ?? currentX
+            let deltaX = currentX - lastX
+            runtime.middleMousePanLastWindowX = currentX
+            panViewport(byPoints: deltaX, smoothly: true)
+            return nil
+        case .otherMouseUp:
+            guard runtime.isMiddleMousePanning else { return event }
+            runtime.isMiddleMousePanning = false
+            runtime.middleMousePanLastWindowX = nil
+            updateTimelineCursor()
+            return nil
+        default:
+            return event
         }
     }
 
@@ -2261,26 +2291,43 @@ struct ClipToolView: View {
         return false
     }
 
-    private func removeKeyMonitor() {
-        if let keyMonitor = runtime.keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            runtime.keyMonitor = nil
-        }
-        if let flagsMonitor = runtime.flagsMonitor {
-            NSEvent.removeMonitor(flagsMonitor)
-            runtime.flagsMonitor = nil
-        }
-        if let scrollMonitor = runtime.scrollMonitor {
-            NSEvent.removeMonitor(scrollMonitor)
-            runtime.scrollMonitor = nil
-        }
-        if let mouseDownMonitor = runtime.mouseDownMonitor {
-            NSEvent.removeMonitor(mouseDownMonitor)
-            runtime.mouseDownMonitor = nil
-        }
-        if let middleMousePanMonitor = runtime.middleMousePanMonitor {
-            NSEvent.removeMonitor(middleMousePanMonitor)
-            runtime.middleMousePanMonitor = nil
+    private func registerWindowInputIfNeeded() {
+        guard runtime.isClipVisible, runtime.registeredWindowID == nil,
+              let window = runtime.clipWindow else { return }
+        runtime.registeredWindowID = ObjectIdentifier(window)
+        ClipWindowEventRouter.shared.register(
+            window: window,
+            owner: ObjectIdentifier(runtime),
+            handleEvent: handleWindowEvent,
+            didBecomeKey: {
+                isOptionKeyPressed = NSEvent.modifierFlags.contains(.option)
+                runtime.isMiddleMousePanning = false
+                runtime.middleMousePanLastWindowX = nil
+            }
+        )
+    }
+
+    private func unregisterWindowInput() {
+        guard let windowID = runtime.registeredWindowID else { return }
+        ClipWindowEventRouter.shared.unregister(windowID: windowID, owner: ObjectIdentifier(runtime))
+        runtime.registeredWindowID = nil
+    }
+
+    private func handleWindowEvent(_ event: NSEvent) -> NSEvent? {
+        switch event.type {
+        case .keyDown:
+            return handleKeyDown(event)
+        case .flagsChanged:
+            isOptionKeyPressed = event.modifierFlags.contains(.option)
+            return event
+        case .scrollWheel:
+            return handleScrollWheel(event)
+        case .leftMouseDown:
+            return handleMouseDown(event)
+        case .otherMouseDown, .otherMouseDragged, .otherMouseUp:
+            return handleMiddleMouseEvent(event)
+        default:
+            return event
         }
     }
 
@@ -3128,11 +3175,8 @@ struct ClipToolView: View {
             syncDisplayedClipRangeImmediately()
             loadPlayerItem()
             installPlayerTimeObserverIfNeeded()
-            installKeyMonitor()
-            installFlagsMonitor()
-            installScrollMonitor()
-            installMouseDownMonitor()
-            installMiddleMousePanMonitor()
+            runtime.isClipVisible = true
+            registerWindowInputIfNeeded()
             scheduleThumbnailStripGeneration(immediate: true)
             if shouldDriveClipTranscriptSidebarTime {
                 syncClipTranscriptSidebarTimeIfNeeded(displayedPlayheadSeconds, force: true)
@@ -3296,7 +3340,8 @@ struct ClipToolView: View {
             activeClipBoundaryDragKind = nil
             syncDisplayedClipRangeImmediately()
             syncSharedPlayheadStateIfNeeded(playheadSeconds, force: true, updateAlignment: true)
-            removeKeyMonitor()
+            runtime.isClipVisible = false
+            unregisterWindowInput()
             removePlayerTimeObserver()
             isOptionKeyPressed = false
             runtime.isMiddleMousePanning = false
@@ -3312,7 +3357,9 @@ struct ClipToolView: View {
         withLifecycleHandlers(clipBaseContent)
             .background(
                 WindowAccessor { window in
+                    unregisterWindowInput()
                     runtime.clipWindow = window
+                    registerWindowInputIfNeeded()
                 }
             )
     }

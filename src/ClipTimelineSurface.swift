@@ -1,7 +1,7 @@
 import AppKit
 import AVFoundation
-import CoreVideo
 import Foundation
+import QuartzCore
 import SwiftUI
 
 final class WaveformRasterHostView: NSView {
@@ -49,7 +49,8 @@ final class WaveformRasterHostView: NSView {
     let thumbnailLayer = CALayer()
     let thumbnailSeparatorLayer = CALayer()
     let waveformClipLayer = CALayer()
-    let waveformLayer = CALayer()
+    let waveformTintLayer = CALayer()
+    let waveformMaskLayer = CALayer()
     let markerContainerLayer = CALayer()
     let suggestionContainerLayer = CALayer()
     let playheadLayer = CALayer()
@@ -68,8 +69,7 @@ final class WaveformRasterHostView: NSView {
     var playheadDisplayWidth: CGFloat = 2
     var isDarkAppearance = false
     var highlightedClipBoundary: ClipBoundaryHighlight?
-    private var livePlaybackDisplayLink: CVDisplayLink?
-    private var hasPendingDisplayLinkTick = false
+    private var livePlaybackDisplayLink: CADisplayLink?
     private var playbackAnchorSeconds: Double = 0
     private var playbackAnchorHostTime: CFTimeInterval = 0
     private var playbackAnchorRate: Float = 0
@@ -247,11 +247,17 @@ final class WaveformRasterHostView: NSView {
         waveformClipLayer.masksToBounds = true
         waveformClipLayer.cornerCurve = .continuous
         waveformClipLayer.cornerRadius = UIRadius.small
-        waveformLayer.contentsGravity = .resize
-        waveformLayer.magnificationFilter = .linear
-        waveformLayer.minificationFilter = .linear
-        waveformLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
-        waveformLayer.actions = [
+        waveformTintLayer.mask = waveformMaskLayer
+        waveformTintLayer.actions = [
+            "backgroundColor": NSNull(),
+            "bounds": NSNull(),
+            "position": NSNull()
+        ]
+        waveformMaskLayer.contentsGravity = .resize
+        waveformMaskLayer.magnificationFilter = .linear
+        waveformMaskLayer.minificationFilter = .linear
+        waveformMaskLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+        waveformMaskLayer.actions = [
             "contents": NSNull(),
             "contentsRect": NSNull(),
             "bounds": NSNull(),
@@ -284,7 +290,7 @@ final class WaveformRasterHostView: NSView {
         surfaceLayer.addSublayer(thumbnailClipLayer)
         thumbnailSeparatorLayer.zPosition = 21
         surfaceLayer.addSublayer(thumbnailSeparatorLayer)
-        waveformClipLayer.addSublayer(waveformLayer)
+        waveformClipLayer.addSublayer(waveformTintLayer)
         waveformClipLayer.zPosition = 22
         surfaceLayer.addSublayer(waveformClipLayer)
         markerContainerLayer.zPosition = 40
@@ -301,6 +307,32 @@ final class WaveformRasterHostView: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if let window, window !== newWindow {
+            NotificationCenter.default.removeObserver(
+                self, name: NSWindow.didChangeOcclusionStateNotification, object: window
+            )
+            stopLivePlaybackTimer()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window else { return }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(windowOcclusionDidChange),
+            name: NSWindow.didChangeOcclusionStateNotification,
+            object: window
+        )
+        updateLivePlaybackTimerState()
+    }
+
+    @objc private func windowOcclusionDidChange() {
+        updateLivePlaybackTimerState()
     }
 
     override func updateTrackingAreas() {
@@ -1055,63 +1087,51 @@ final class WaveformRasterHostView: NSView {
             height: 1
         )
         waveformClipLayer.frame = waveformRect()
-        waveformLayer.frame = waveformClipLayer.bounds
+        waveformTintLayer.frame = waveformClipLayer.bounds
+        waveformMaskLayer.frame = waveformTintLayer.bounds
         markerContainerLayer.frame = timelineRect()
         suggestionContainerLayer.frame = surfaceLayer.bounds
         updateTimelineDecorationLayers()
         PlayheadDiagnostics.shared.noteLayoutPass(source: "waveform_host_layout")
     }
 
+    private final class DisplayLinkTarget: NSObject {
+        weak var view: WaveformRasterHostView?
+
+        @objc func tick(_ displayLink: CADisplayLink) {
+            view?.tickLivePlayhead()
+        }
+    }
+
     private func startLivePlaybackTimerIfNeeded() {
         guard livePlaybackDisplayLink == nil else { return }
-
-        var displayLink: CVDisplayLink?
-        let createStatus = CVDisplayLinkCreateWithActiveCGDisplays(&displayLink)
-        guard createStatus == kCVReturnSuccess, let displayLink else { return }
-
-        let callbackStatus = CVDisplayLinkSetOutputCallback(
-            displayLink,
-            { _, _, _, _, _, userInfo in
-                guard let userInfo else { return kCVReturnSuccess }
-                let hostView = Unmanaged<WaveformRasterHostView>.fromOpaque(userInfo).takeUnretainedValue()
-                hostView.scheduleLivePlaybackTick()
-                return kCVReturnSuccess
-            },
-            Unmanaged.passUnretained(self).toOpaque()
-        )
-
-        guard callbackStatus == kCVReturnSuccess else {
-            return
-        }
-
+        let target = DisplayLinkTarget()
+        target.view = self
+        let displayLink = displayLink(target: target, selector: #selector(DisplayLinkTarget.tick(_:)))
         livePlaybackDisplayLink = displayLink
-        CVDisplayLinkStart(displayLink)
+        displayLink.add(to: .main, forMode: .common)
     }
 
     private func stopLivePlaybackTimer() {
-        if let livePlaybackDisplayLink {
-            CVDisplayLinkStop(livePlaybackDisplayLink)
-            self.livePlaybackDisplayLink = nil
-        }
-        hasPendingDisplayLinkTick = false
+        livePlaybackDisplayLink?.invalidate()
+        livePlaybackDisplayLink = nil
     }
 
     func updateLivePlaybackTimerState() {
         let isPlaying = (player?.rate ?? 0) != 0
-        let shouldRunDisplayLink = isDraggingPlayhead || isPlaying
-
-        guard shouldRunDisplayLink else {
-            stopLivePlaybackTimer()
-            if player != nil {
-                updatePlaybackAnchor(seconds: modelPlayheadSeconds, rate: 0, forceDisplaySync: true)
-            } else {
-                hasPlaybackAnchor = false
-                playbackAnchorRate = 0
-            }
+        if let window, isDraggingPlayhead || (isPlaying && window.occlusionState.contains(.visible)) {
+            startLivePlaybackTimerIfNeeded()
             return
         }
 
-        startLivePlaybackTimerIfNeeded()
+        stopLivePlaybackTimer()
+        guard !isPlaying else { return }
+        if player != nil {
+            updatePlaybackAnchor(seconds: modelPlayheadSeconds, rate: 0, forceDisplaySync: true)
+        } else {
+            hasPlaybackAnchor = false
+            playbackAnchorRate = 0
+        }
     }
 
     private func benchmarkPlayheadPoint(forX x: CGFloat) -> NSPoint {
@@ -1142,24 +1162,27 @@ final class WaveformRasterHostView: NSView {
         let predicted = predictedPlaybackSeconds(at: CACurrentMediaTime())
         applyDisplayedPlayhead(predicted)
     }
-
-    private func scheduleLivePlaybackTick() {
-        guard !hasPendingDisplayLinkTick else { return }
-        hasPendingDisplayLinkTick = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.hasPendingDisplayLinkTick = false
-            self.tickLivePlayhead()
-        }
-    }
 }
 
 final class WaveformRasterCoordinator {
+    private struct RasterSize: Hashable {
+        let width: Int
+        let usesDetailedBars: Bool
+
+        init(zoomBucket: Double) {
+            width = Int(min(98_304, max(4_096, (1_024.0 * zoomBucket).rounded())))
+            usesDetailedBars = zoomBucket >= 32
+        }
+    }
+
     private var zoomRenderBuckets: [Double] = [1, 2, 4, 8, 16, 32, 64, 96, 128, 192, 256]
     private(set) var cachedSessionID: UUID?
     private(set) var cachedSamples: [Double] = []
-    private(set) var cachedBucketImages: [Double: CGImage] = [:]
-    private(set) var cachedIsDarkAppearance = false
+    private var cachedBucketImages: [RasterSize: CGImage] = [:]
+    private var bucketAccessOrder: [RasterSize] = []
+    private var bucketImageBytes = 0
+    // A single maximum-width alpha mask costs 9 MiB.
+    private let bucketImageByteLimit = 48 * 1_024 * 1_024
     var lastAppliedContentsRect: CGRect = .null
     var lastContentsRectUpdateTime: CFTimeInterval = 0
     var lastAppliedBounds: CGRect = .zero
@@ -1180,25 +1203,26 @@ final class WaveformRasterCoordinator {
         let normalized = Array(Set(buckets.map { max(1, $0) })).sorted()
         guard !normalized.isEmpty, normalized != zoomRenderBuckets else { return }
         zoomRenderBuckets = normalized
-        let keep = Set(zoomRenderBuckets)
-        cachedBucketImages = cachedBucketImages.filter { keep.contains($0.key) }
+        let keep = Set(normalized.map(RasterSize.init))
+        for bucket in bucketAccessOrder.filter({ !keep.contains($0) }) {
+            removeCachedImage(for: bucket)
+        }
         lastAppliedZoomBucket = -1
     }
 
     @discardableResult
-    func rebuildImageIfNeeded(sessionID: UUID, samples: [Double], isDarkAppearance: Bool) -> Bool {
+    func rebuildImageIfNeeded(sessionID: UUID, samples: [Double]) -> Bool {
         let needsRebuild =
-            cachedBucketImages.isEmpty ||
             cachedSessionID != sessionID ||
-            cachedSamples.count != samples.count ||
-            cachedIsDarkAppearance != isDarkAppearance
+            cachedSamples.count != samples.count
 
         guard needsRebuild else { return false }
 
         cachedSessionID = sessionID
         cachedSamples = samples
-        cachedIsDarkAppearance = isDarkAppearance
         cachedBucketImages = [:]
+        bucketAccessOrder = []
+        bucketImageBytes = 0
         lastAppliedContentsRect = .null
         lastContentsRectUpdateTime = 0
         lastAppliedBounds = .zero
@@ -1213,28 +1237,41 @@ final class WaveformRasterCoordinator {
     }
 
     func image(for zoomBucket: Double) -> CGImage? {
-        if let cached = cachedBucketImages[zoomBucket] {
+        let size = RasterSize(zoomBucket: zoomBucket)
+        if let cached = cachedBucketImages[size] {
+            bucketAccessOrder.removeAll { $0 == size }
+            bucketAccessOrder.append(size)
             return cached
         }
         guard !cachedSamples.isEmpty else { return nil }
         let diagnosticsStart = CACurrentMediaTime()
-        let width = Int(min(98_304, max(4_096, (1_024.0 * zoomBucket).rounded())))
-        let peaks = makePeaks(samples: cachedSamples, targetWidth: width)
-        guard let image = makeWaveformImage(
+        let peaks = makePeaks(samples: cachedSamples, targetWidth: size.width)
+        guard let image = makeWaveformMask(
             peaks: peaks,
             height: 96,
-            isDarkAppearance: cachedIsDarkAppearance,
-            useSkippedColumns: zoomBucket >= 32,
-            zoomBucket: zoomBucket
+            usesDetailedBars: size.usesDetailedBars
         ) else {
             return nil
         }
-        cachedBucketImages[zoomBucket] = image
+        let imageBytes = image.bytesPerRow * image.height
+        while bucketImageBytes + imageBytes > bucketImageByteLimit, let oldest = bucketAccessOrder.first {
+            removeCachedImage(for: oldest)
+        }
+        cachedBucketImages[size] = image
+        bucketAccessOrder.append(size)
+        bucketImageBytes += imageBytes
         let rebuildDuration = CACurrentMediaTime() - diagnosticsStart
         Task { @MainActor in
             PlayheadDiagnostics.shared.noteWaveformImageRebuild(duration: rebuildDuration)
         }
         return image
+    }
+
+    private func removeCachedImage(for size: RasterSize) {
+        if let image = cachedBucketImages.removeValue(forKey: size) {
+            bucketImageBytes -= image.bytesPerRow * image.height
+        }
+        bucketAccessOrder.removeAll { $0 == size }
     }
 
     private func makePeaks(samples: [Double], targetWidth: Int) -> [Double] {
@@ -1279,29 +1316,22 @@ final class WaveformRasterCoordinator {
         return peaks
     }
 
-    private func makeWaveformImage(
+    private func makeWaveformMask(
         peaks: [Double],
         height: Int,
-        isDarkAppearance: Bool,
-        useSkippedColumns: Bool,
-        zoomBucket: Double
+        usesDetailedBars: Bool
     ) -> CGImage? {
         guard !peaks.isEmpty else { return nil }
 
         let width = peaks.count
-        let bytesPerPixel = 4
-        let bytesPerRow = width * bytesPerPixel
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
-
         guard let context = CGContext(
             data: nil,
             width: width,
             height: height,
             bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo
+            bytesPerRow: width,
+            space: nil,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.alphaOnly.rawValue)
         ) else {
             return nil
         }
@@ -1309,31 +1339,18 @@ final class WaveformRasterCoordinator {
         context.setShouldAntialias(false)
         context.interpolationQuality = .none
         context.clear(CGRect(x: 0, y: 0, width: width, height: height))
-
-        let barAlpha: CGFloat = {
-            if zoomBucket >= 32 {
-                return isDarkAppearance ? 0.64 : 0.58
-            }
-            return isDarkAppearance ? 0.43 : 0.37
-        }()
-        let barColor: NSColor = {
-            if isDarkAppearance {
-                return NSColor(calibratedWhite: 1.0, alpha: barAlpha)
-            }
-            return NSColor.labelColor.withAlphaComponent(barAlpha)
-        }()
-        context.setFillColor(barColor.cgColor)
+        context.setFillColor(gray: 1, alpha: 1)
 
         let baselineY = 2.0
         let maxBarHeight = max(1.0, CGFloat(height) - 4.0)
 
         let minNormalizedBar: Double = {
-            if zoomBucket >= 32 { return 0.02 }
+            if usesDetailedBars { return 0.02 }
             return 0.01
         }()
 
         for x in 0..<width {
-            if useSkippedColumns && x % 2 != 0 {
+            if usesDetailedBars && x % 2 != 0 {
                 continue
             }
             let peak = peaks[x]
@@ -1572,7 +1589,8 @@ struct WaveformRasterLayerView: NSViewRepresentable, Equatable {
                 height: 1
             )
             nsView.waveformClipLayer.frame = waveformRect
-            nsView.waveformLayer.frame = nsView.waveformClipLayer.bounds
+            nsView.waveformTintLayer.frame = nsView.waveformClipLayer.bounds
+            nsView.waveformMaskLayer.frame = nsView.waveformTintLayer.bounds
             nsView.markerContainerLayer.frame = timelineRect
             nsView.suggestionContainerLayer.frame = nsView.surfaceLayer.bounds
             context.coordinator.lastAppliedBounds = nsView.bounds
@@ -1671,8 +1689,7 @@ struct WaveformRasterLayerView: NSViewRepresentable, Equatable {
         if needsFullTimelineUpdate {
             let didRebuildImage = context.coordinator.rebuildImageIfNeeded(
                 sessionID: sourceSessionID,
-                samples: samples,
-                isDarkAppearance: isDarkAppearance
+                samples: samples
             )
 
             nsView.updateTimelineDecorationLayers()
@@ -1681,17 +1698,21 @@ struct WaveformRasterLayerView: NSViewRepresentable, Equatable {
                 image = context.coordinator.image(for: zoomBucket)
             }
 
-            if let image,
-               (didRebuildImage || context.coordinator.lastAppliedZoomBucket != zoomBucket || nsView.waveformLayer.contents == nil) {
-                nsView.waveformLayer.contents = image
-                context.coordinator.lastAppliedZoomBucket = zoomBucket
-                nsView.waveformLayer.magnificationFilter = zoomBucket >= 32 ? .nearest : .linear
-                nsView.waveformLayer.minificationFilter = .linear
-            }
-
-            if image == nil {
-                nsView.waveformLayer.contents = nil
-            } else {
+            if let image {
+                let usesDetailedBars = zoomBucket >= 32
+                let waveColor = isDarkAppearance ? NSColor(calibratedWhite: 1, alpha: 1) : NSColor.labelColor
+                let waveOpacity: CGFloat = usesDetailedBars
+                    ? (isDarkAppearance ? 0.64 : 0.58)
+                    : (isDarkAppearance ? 0.43 : 0.37)
+                let tint = waveColor.withAlphaComponent(waveOpacity).cgColor
+                if nsView.waveformTintLayer.backgroundColor != tint {
+                    nsView.waveformTintLayer.backgroundColor = tint
+                }
+                if didRebuildImage || context.coordinator.lastAppliedZoomBucket != zoomBucket || nsView.waveformMaskLayer.contents == nil {
+                    nsView.waveformMaskLayer.contents = image
+                    context.coordinator.lastAppliedZoomBucket = zoomBucket
+                    nsView.waveformMaskLayer.magnificationFilter = usesDetailedBars ? .nearest : .linear
+                }
                 let newContentsRect = CGRect(
                     x: rawStartNorm,
                     y: 0,
@@ -1714,10 +1735,10 @@ struct WaveformRasterLayerView: NSViewRepresentable, Equatable {
                             anim.duration = 0.20
                             anim.timingFunction = CAMediaTimingFunction(name: .easeOut)
                             anim.isRemovedOnCompletion = true
-                            nsView.waveformLayer.add(anim, forKey: "viewportRecenter")
+                            nsView.waveformMaskLayer.add(anim, forKey: "viewportRecenter")
                         }
                     }
-                    nsView.waveformLayer.contentsRect = newContentsRect
+                    nsView.waveformMaskLayer.contentsRect = newContentsRect
                     context.coordinator.lastAppliedContentsRect = newContentsRect
 
                     if oldRect != .null {
@@ -1738,6 +1759,8 @@ struct WaveformRasterLayerView: NSViewRepresentable, Equatable {
                     }
                     context.coordinator.lastContentsRectUpdateTime = now
                 }
+            } else {
+                nsView.waveformMaskLayer.contents = nil
             }
             context.coordinator.lastStaticTimelineSignature = staticTimelineSignature
         }
