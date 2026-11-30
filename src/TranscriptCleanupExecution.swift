@@ -15,7 +15,7 @@ struct TranscriptCleanupExecutionPlan: Sendable {
     var indexesEveryWord: Bool = true
 
     static let local = TranscriptCleanupExecutionPlan(
-        maximumInputBytes: 8_000, maximumWords: 60, concurrency: 1, minimumRetryWords: 60
+        maximumInputBytes: 8_000, maximumWords: 60, concurrency: 1, minimumRetryWords: 15, maximumSplitDepth: 2
     )
 
     static func cloud(tokenLimit: Int, glossary: String) -> Self {
@@ -32,6 +32,7 @@ enum TranscriptCleanupExecution {
     private enum BatchResult: Sendable {
         case completed(TranscriptCleanupBatch, [TranscriptCleanupEdit])
         case split(TranscriptCleanupBatch)
+        case blocked(TranscriptCleanupBatch)
     }
 
     static func batches(words: [TranscriptCleanupWord], plan: TranscriptCleanupExecutionPlan) -> [TranscriptCleanupBatch] {
@@ -79,7 +80,8 @@ enum TranscriptCleanupExecution {
         generate: @escaping @Sendable (TranscriptCleanupBatch) async throws -> String,
         parse: @escaping @Sendable (String, [TranscriptCleanupWord], Range<Int>) async throws -> [TranscriptCleanupEdit] = { try TranscriptCleanup.parse($0, words: $1, allowedRange: $2) },
         onProgress: @escaping @Sendable (Int, Int) async -> Void = { _, _ in },
-        onDiagnostics: @escaping @Sendable (String) async -> Void = { _ in }
+        onDiagnostics: @escaping @Sendable (String) async -> Void = { _ in },
+        onBlockedSection: @escaping @Sendable (Int) async -> Void = { _ in }
     ) async throws -> [TranscriptCleanupEdit] {
         try Task.checkCancellation()
         let initialBatches = batches(words: words, plan: plan)
@@ -108,6 +110,9 @@ enum TranscriptCleanupExecution {
                             try Task.checkCancellation()
                             let edits = try await parse(response, words, request.range)
                             return .completed(request, edits)
+                        } catch TranscriptCleanupError.sectionBlocked {
+                            try Task.checkCancellation()
+                            return .blocked(request)
                         } catch TranscriptCleanupError.invalidResponse where request.range.count > plan.minimumRetryWords && request.splitDepth < plan.maximumSplitDepth {
                             // Long responses can be truncated or lose their word references. Retry
                             // smaller ranges instead of discarding a long recording's cleanup.
@@ -123,8 +128,13 @@ enum TranscriptCleanupExecution {
                     proposed += edits
                     completedWords += request.range.count
                     await onProgress(completedWords, words.count)
+                case .blocked(let request):
+                    completedWords += request.range.count
+                    await onDiagnostics("Provider declined cleanup for words \(request.range.lowerBound)..<\(request.range.upperBound); left unchanged and continuing")
+                    await onBlockedSection(request.range.count)
+                    await onProgress(completedWords, words.count)
                 case .split(let request):
-                    await onDiagnostics("Cleanup response failed validation; retrying two smaller correction ranges (one retry level maximum)")
+                    await onDiagnostics("Cleanup response failed validation; retrying two smaller correction ranges (retry level \(request.splitDepth + 1) of \(plan.maximumSplitDepth))")
                     let midpoint = request.range.lowerBound + request.range.count / 2
                     let boundary = segmentBoundary(near: midpoint, after: request.range.lowerBound, words: words)
                     // The input already fit. Split only the editable range so retries

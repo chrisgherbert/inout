@@ -10,6 +10,7 @@ final class TranscriptCleanupSession: ObservableObject {
         let progress: @Sendable (Int, Int) async -> Void
         let diagnostics: @Sendable (String) async -> Void
         let skipped: @Sendable (Int) async -> Void
+        let blocked: @Sendable (Int) async -> Void
     }
 
     @Published private(set) var phase: Phase = .idle
@@ -17,6 +18,19 @@ final class TranscriptCleanupSession: ObservableObject {
     @Published private(set) var errorText: String?
     @Published private(set) var edits: [TranscriptCleanupEdit] = []
     @Published private(set) var skippedSuggestions = 0
+    @Published private(set) var blockedSections = 0
+    @Published private(set) var blockedWords = 0
+
+    var blockedSectionMessage: String? {
+        guard blockedSections > 0 else { return nil }
+        return "The AI provider declined \(blockedSections) section\(blockedSections == 1 ? "" : "s") (\(blockedWords) words). Those sections were left unchanged."
+    }
+
+    var emptyResultMessage: String {
+        if blockedSections > 0 { return "No verified corrections. Some sections could not be processed." }
+        return skippedSuggestions == 0 ? "No corrections suggested." : "No corrections could be safely matched."
+    }
+
     @Published var selected: Set<Int> = []
     @Published var isReviewing = false
     @Published private(set) var completedWords = 0
@@ -39,7 +53,9 @@ final class TranscriptCleanupSession: ObservableObject {
         phase = .failed
     }
 
-    func didApply(count: Int, before: [TranscriptSegment], after: [TranscriptSegment], sourceID: UUID) {
+    func didApply(count: Int, before: [TranscriptSegment], after: [TranscriptSegment], sourceID: UUID, blockedSections: Int = 0, blockedWords: Int = 0) {
+        self.blockedSections = blockedSections
+        self.blockedWords = blockedWords
         appliedCount = count
         undoSnapshot = before
         snapshot = after
@@ -74,6 +90,8 @@ final class TranscriptCleanupSession: ObservableObject {
         edits = []
         selected = []
         skippedSuggestions = 0
+        blockedSections = 0
+        blockedWords = 0
         errorText = nil
         progress = ""
         phase = .idle
@@ -99,7 +117,7 @@ final class TranscriptCleanupSession: ObservableObject {
             self.completedWords = max(0, completed)
             self.totalWords = max(0, total)
             self.progress = completed == 0 ? "Reviewing transcript…"
-                : "Reviewed \(completed.formatted()) of \(total.formatted()) words…"
+                : "\(self.blockedSections > 0 ? "Processed" : "Reviewed") \(completed.formatted()) of \(total.formatted()) words…"
         }, diagnostics: { @MainActor [weak self] message in
             guard let self, self.requestID == id else { return }
             await diagnostics(message)
@@ -108,6 +126,10 @@ final class TranscriptCleanupSession: ObservableObject {
         }, skipped: { @MainActor [weak self] count in
             guard let self, self.requestID == id else { return }
             self.skippedSuggestions += count
+        }, blocked: { @MainActor [weak self] wordCount in
+            guard let self, self.requestID == id else { return }
+            self.blockedSections += 1
+            self.blockedWords += wordCount
         })
         task = Task { [weak self] in
             do {

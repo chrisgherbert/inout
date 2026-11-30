@@ -98,6 +98,20 @@ struct ClaudeSmartMarkerProvider: SmartMarkerCandidateProvider {
         )
     }
 
+    func generateTranscriptCorrections(
+        entries: [SmartMarkerTranscriptEntry],
+        instructions: String,
+        onDiagnostics: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        let started = Date()
+        let response = try await client.generateTranscriptCorrections(
+            transcript: entries.map { "[\($0.ordinal)] \($0.text)" }.joined(separator: "\n"),
+            instructions: instructions
+        )
+        await onDiagnostics("\(displayName) cleanup response received in \(String(format: "%.1f", Date().timeIntervalSince(started)))s")
+        return response
+    }
+
     func refine(request: SmartMarkerRefinementRequest) async throws -> SmartMarkerRefinementResponse {
         try await client.refine(request: request)
     }
@@ -137,6 +151,20 @@ struct GeminiSmartMarkerProvider: SmartMarkerCandidateProvider {
         )
     }
 
+    func generateTranscriptCorrections(
+        entries: [SmartMarkerTranscriptEntry],
+        instructions: String,
+        onDiagnostics: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        let started = Date()
+        let response = try await client.generateTranscriptCorrections(
+            transcript: entries.map { "[\($0.ordinal)] \($0.text)" }.joined(separator: "\n"),
+            instructions: instructions
+        )
+        await onDiagnostics("\(displayName) cleanup response received in \(String(format: "%.1f", Date().timeIntervalSince(started)))s")
+        return response
+    }
+
     func refine(request: SmartMarkerRefinementRequest) async throws -> SmartMarkerRefinementResponse {
         try await client.refine(request: request)
     }
@@ -157,6 +185,21 @@ enum SmartMarkerStructuredOutput {
             "required": ["markers"]
         ]
     }
+
+    static let transcriptCorrectionsSchema: [String: Any] = [
+        "type": "object", "additionalProperties": false,
+        "properties": ["edits": [
+            "type": "array", "items": [
+                "type": "object", "additionalProperties": false,
+                "properties": [
+                    "segments": ["type": "array", "items": ["type": "integer"]],
+                    "from": ["type": "string"], "to": ["type": "string"]
+                ],
+                "required": ["segments", "from", "to"]
+            ]
+        ]],
+        "required": ["edits"]
+    ]
 
     static let documentSchema: [String: Any] = [
         "type": "object",
@@ -318,6 +361,16 @@ struct ClaudeMessagesClient: Sendable {
             Self.outputText(from: try await perform(path: "/v1/messages", method: "POST", body: body)),
             provider: "Claude"
         )
+    }
+
+    func generateTranscriptCorrections(transcript: String, instructions: String) async throws -> String {
+        let body = try Self.transcriptCorrectionsRequestBody(model: model, transcript: transcript, instructions: instructions)
+        return try Self.outputText(from: await perform(path: "/v1/messages", method: "POST", body: body))
+    }
+
+    static func transcriptCorrectionsRequestBody(model: String, transcript: String, instructions: String) throws -> Data {
+        try requestBody(model: model, system: instructions, prompt: transcript,
+                        schema: SmartMarkerStructuredOutput.transcriptCorrectionsSchema)
     }
 
     func refine(request: SmartMarkerRefinementRequest) async throws
@@ -492,6 +545,11 @@ struct GeminiGenerateContentClient: Sendable {
             schema: SmartMarkerStructuredOutput.documentSchema
         )
         return try SmartMarkerStructuredOutput.parseDocument(text, provider: "Gemini")
+    }
+
+    func generateTranscriptCorrections(transcript: String, instructions: String) async throws -> String {
+        try await generate(system: instructions, prompt: transcript,
+                           schema: SmartMarkerStructuredOutput.transcriptCorrectionsSchema)
     }
 
     func refine(request: SmartMarkerRefinementRequest) async throws

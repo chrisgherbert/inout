@@ -194,6 +194,59 @@ struct TranscriptCleanupSmoke {
         }
         let localBatches = TranscriptCleanupExecution.batches(words: words, plan: .local)
         try require(localBatches.allSatisfy { $0.range.count <= 60 }, "Local model exceeded its word budget")
+        let localRetryProbe = CleanupExecutionProbe()
+        let localWords = Array(words.prefix(60))
+        _ = try await TranscriptCleanupExecution.suggest(words: localWords, plan: .local, generate: { request in
+            await localRetryProbe.start(request.range)
+            await localRetryProbe.finish()
+            if request.splitDepth == 0 { return "malformed local response" }
+            return #"{"edits":[]}"#
+        })
+        let localRetryStats = await localRetryProbe.stats()
+        let localInitialCount = TranscriptCleanupExecution.batches(words: localWords, plan: .local).count
+        try require(localRetryStats.ranges.count == localInitialCount * 3, "Local batches could not retry invalid responses")
+        try require(localRetryStats.ranges.dropFirst().contains { $0.count < 60 }, "Local retry did not reduce the editable range")
+
+        let localFailureProbe = CleanupExecutionProbe()
+        do {
+            _ = try await TranscriptCleanupExecution.suggest(words: localWords, plan: .local, generate: { request in
+                await localFailureProbe.start(request.range)
+                return "invalid"
+            })
+            throw CleanupSmokeError.failed("Invalid local retries returned results")
+        } catch TranscriptCleanupError.invalidResponse { }
+        let localFailureStats = await localFailureProbe.stats()
+        try require(localFailureStats.ranges.count <= 7, "Local retries were not bounded")
+
+        let refusalWords = Array(words.prefix(120))
+        let refusalProbe = CleanupExecutionProbe()
+        let partialEdits = try await TranscriptCleanupExecution.suggest(words: refusalWords, plan: .local, generate: { request in
+            await refusalProbe.start(request.range)
+            await refusalProbe.finish()
+            if request.range.lowerBound == 40 { throw TranscriptCleanupError.sectionBlocked }
+            let index = request.range.lowerBound
+            return "{\"edits\":[{\"startWord\":\(index),\"endWord\":\(index),\"original\":\"word\",\"replacement\":\"Word\"}]}"
+        }, onProgress: { completed, _ in await refusalProbe.progress(completed) },
+           onBlockedSection: { count in await refusalProbe.blocked(count) })
+        let refusalStats = await refusalProbe.stats()
+        let refusalCounts = await refusalProbe.blockedCounts()
+        try require(partialEdits.map(\.startWord) == [0, 80], "A blocked section discarded other verified corrections")
+        try require(refusalStats.ranges.count == 3, "A blocked section retried or stopped subsequent requests")
+        try require(refusalCounts == [40] && refusalStats.progress.last == 120, "Blocked section counts or final progress were lost")
+        let partiallyCorrected = try TranscriptCleanup.applying(partialEdits, to: Array(source.prefix(3)))
+        try require(partiallyCorrected[1].text == source[1].text, "Blocked section was modified")
+        try require(partiallyCorrected[1].timedWords.map(\.start) == source[1].timedWords.map(\.start), "Blocked section timing changed")
+
+        let allBlockedProbe = CleanupExecutionProbe()
+        let allBlockedEdits = try await TranscriptCleanupExecution.suggest(words: refusalWords, plan: .local,
+            generate: { _ in throw TranscriptCleanupError.sectionBlocked },
+            onProgress: { completed, _ in await allBlockedProbe.progress(completed) },
+            onBlockedSection: { count in await allBlockedProbe.blocked(count) })
+        let allBlockedCounts = await allBlockedProbe.blockedCounts()
+        let allBlockedStats = await allBlockedProbe.stats()
+        try require(allBlockedEdits.isEmpty && allBlockedCounts == [40, 40, 40], "All-blocked cleanup returned edits or lost coverage")
+        try require(allBlockedStats.progress.last == 120, "All-blocked cleanup failed to finish")
+
         let parallelProbe = CleanupExecutionProbe()
         let parallelEdits = try await TranscriptCleanupExecution.suggest(words: words, plan: splitPlan, generate: { request in
             await parallelProbe.start(request.range)
@@ -275,6 +328,9 @@ private actor CleanupExecutionProbe {
     private var active = 0
     private var maximumActive = 0
     private var completed: [Int] = []
+    private var blockedWordCounts: [Int] = []
+    func blocked(_ count: Int) { blockedWordCounts.append(count) }
+    func blockedCounts() -> [Int] { blockedWordCounts }
 
     func start(_ range: Range<Int>) {
         ranges.append(range)
@@ -322,6 +378,7 @@ private func verifyBackgroundSession(source: [TranscriptSegment], edits: [Transc
         await callbacks.progress(2, 5)
         await gate.wait()
         await callbacks.skipped(1)
+        await callbacks.blocked(40)
         return edits
     }
     try require(session.phase == .running, "Cleanup did not start without a sheet")
@@ -335,6 +392,8 @@ private func verifyBackgroundSession(source: [TranscriptSegment], edits: [Transc
     try require(session.selected == Set(edits.map(\.id)), "Review selection was not retained")
     try require(session.snapshot[0].text == source[0].text, "Cleanup applied edits without review")
     try require(session.skippedSuggestions == 1, "Skipped suggestions were lost")
+    try require(session.blockedSections == 1 && session.blockedWords == 40 && session.blockedSectionMessage != nil,
+                "Blocked section warning was lost")
     session.selected.remove(edits[0].id)
     try require(session.selected.count == edits.count - 1, "Review selection could not be edited")
 
@@ -345,6 +404,7 @@ private func verifyBackgroundSession(source: [TranscriptSegment], edits: [Transc
         await cancelledGate.wait() // Deliberately simulate a provider ignoring cancellation.
         await callbacks.progress(999, 999)
         await callbacks.skipped(999)
+        await callbacks.blocked(999)
         await oldFinished.release()
         return edits
     }
@@ -357,11 +417,24 @@ private func verifyBackgroundSession(source: [TranscriptSegment], edits: [Transc
     await cancelledGate.release()
     await oldFinished.wait()
     try await Task.sleep(nanoseconds: 5_000_000)
-    try require(session.phase == .ready && session.edits.isEmpty && session.skippedSuggestions == 0,
+    try require(session.phase == .ready && session.edits.isEmpty && session.skippedSuggestions == 0 && session.blockedSections == 0,
                 "Cancelled request overwrote the newer result")
     try require(!session.progress.contains("999"), "Cancelled request overwrote current progress")
     try require(!cancelledCompletionRan, "Cancelled cleanup invoked automatic application")
     try require(session.canStartNewCleanup, "A no-change result cannot start another cleanup")
+
+    session.start(source: source, sourceID: sourceID) { callbacks in
+        await callbacks.blocked(40)
+        return []
+    }
+    try await waitFor { session.phase == .ready }
+    try require(session.emptyResultMessage.contains("could not be processed"), "Blocked result incorrectly claimed no corrections were needed")
+    let blockedSections = session.blockedSections
+    let blockedWords = session.blockedWords
+    session.reset()
+    session.didApply(count: 1, before: source, after: source, sourceID: sourceID,
+                     blockedSections: blockedSections, blockedWords: blockedWords)
+    try require(session.blockedSectionMessage != nil, "Applying verified corrections hid the partial-completion warning")
 
     session.start(source: source, sourceID: sourceID) { _ in throw CleanupSmokeError.failed("test failure") }
     try await waitFor { session.phase == .failed }

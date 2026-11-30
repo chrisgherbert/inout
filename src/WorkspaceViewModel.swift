@@ -82,10 +82,7 @@ final class WorkspaceViewModel: ObservableObject {
     @Published var sourceInfo: SourceMediaInfo? {
         didSet { sourcePresentation.sourceInfo = sourceInfo }
     }
-    var transcriptCleanupProviderID = UserDefaults.standard.string(forKey: "prefs.transcriptCleanupProviderID")
-        .flatMap(SmartMarkerProviderID.init(rawValue:)) ?? SmartMarkerPreferences.providerID {
-        didSet { UserDefaults.standard.set(transcriptCleanupProviderID.rawValue, forKey: "prefs.transcriptCleanupProviderID") }
-    }
+    var transcriptCleanupProviderID: SmartMarkerProviderID { SmartMarkerPreferences.providerID }
     var transcriptCleanupGlossary = ""
     @Published var originalTranscriptSegments: [TranscriptSegment]?
     @Published var transcriptSegments: [TranscriptSegment] = [] {

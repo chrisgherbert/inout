@@ -19,11 +19,14 @@ struct TranscriptCleanupEdit: Codable, Identifiable, Sendable {
 enum TranscriptCleanupError: LocalizedError {
     case invalidResponse
     case transcriptChanged
+    case sectionBlocked
 
     var errorDescription: String? {
         switch self {
         case .invalidResponse:
             return "The cleanup response could not be safely matched to the transcript. No changes were applied. Request timing and retry details are in the Activity Console."
+        case .sectionBlocked:
+            return "The AI provider declined to process this transcript section."
         case .transcriptChanged:
             return "The transcript changed during cleanup. Close this window and start again."
         }

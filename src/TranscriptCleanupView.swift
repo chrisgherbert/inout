@@ -48,7 +48,11 @@ struct TranscriptCleanupPopover: View {
     @ObservedObject var session: TranscriptCleanupSession
     @ObservedObject var source: SourcePresentationModel
     @Environment(\.dismiss) private var dismiss
-    @State private var providerID: SmartMarkerProviderID
+    @AppStorage(SmartMarkerPreferences.providerKey) private var settingsProviderRawValue = SmartMarkerProviderID.appleIntelligence.rawValue
+    @State private var providerOverride: SmartMarkerProviderID?
+    private var providerID: SmartMarkerProviderID {
+        providerOverride ?? SmartMarkerProviderID(rawValue: settingsProviderRawValue) ?? .appleIntelligence
+    }
     @State private var glossary: String
     @State private var showsSetup = false
     @State private var errorText: String?
@@ -57,7 +61,6 @@ struct TranscriptCleanupPopover: View {
         self.model = model
         self.session = session
         self.source = source
-        _providerID = State(initialValue: model.transcriptCleanupProviderID)
         _glossary = State(initialValue: model.transcriptCleanupGlossary)
     }
 
@@ -91,7 +94,7 @@ struct TranscriptCleanupPopover: View {
                 case .ready:
                     Text("Transcript Corrections").font(.headline)
                     if session.edits.isEmpty {
-                        Text(session.skippedSuggestions == 0 ? "No corrections suggested." : "No corrections could be safely matched.")
+                        Text(session.emptyResultMessage)
                             .foregroundStyle(.secondary)
                         Divider()
                         HStack {
@@ -127,6 +130,9 @@ struct TranscriptCleanupPopover: View {
                     }
                 }
             }
+            if let message = session.blockedSectionMessage, session.phase == .ready || session.phase == .applied {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+            }
             if let errorText { Text(errorText).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
             if model.originalTranscriptSegments != nil && session.phase != .running {
                 Divider()
@@ -144,6 +150,8 @@ struct TranscriptCleanupPopover: View {
         }
         .buttonStyle(.bordered).controlSize(.small)
         .padding(16).frame(width: 340)
+        .onAppear { providerOverride = nil }
+        .onChange(of: settingsProviderRawValue) { _, _ in providerOverride = nil }
         .onChange(of: source.sourceSessionID) { _, _ in dismiss() }
     }
 
@@ -163,7 +171,7 @@ struct TranscriptCleanupPopover: View {
             HStack(spacing: 12) {
                 Text("Provider").foregroundStyle(.secondary)
                 Spacer(minLength: 12)
-                Picker("Provider", selection: $providerID) {
+                Picker("Provider", selection: Binding(get: { providerID }, set: { providerOverride = $0 })) {
                     ForEach(SmartMarkerProviderID.allCases) { Text($0.title).tag($0) }
                 }.labelsHidden().fixedSize()
             }
@@ -224,7 +232,7 @@ struct TranscriptCleanupStatusView<DefaultStatus: View>: View {
                 Text("Cleaning up transcript…")
             case .ready:
                 if session.edits.isEmpty {
-                    Text(session.skippedSuggestions == 0 ? "No corrections suggested." : "No corrections could be safely matched.")
+                    Text(session.emptyResultMessage)
                     Spacer(minLength: 0)
                     Button("Done") { session.reset() }
                 } else {
@@ -235,6 +243,10 @@ struct TranscriptCleanupStatusView<DefaultStatus: View>: View {
                     .foregroundStyle(.red).textSelection(.enabled).lineLimit(2)
             case .idle:
                 defaultStatus()
+            }
+            if (session.phase == .ready || session.phase == .applied), session.blockedSections > 0 {
+                Text("\(session.blockedSections) section\(session.blockedSections == 1 ? "" : "s") unchanged.")
+                    .help(session.blockedSectionMessage ?? "")
             }
         }
         .font(.caption).foregroundStyle(.secondary).controlSize(.small)
@@ -294,6 +306,9 @@ struct TranscriptCleanupSidebar<Transcript: View>: View {
                 }.padding(.vertical, 2)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let message = session.blockedSectionMessage {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+            }
             if session.skippedSuggestions > 0 {
                 Text("\(session.skippedSuggestions) suggestions skipped because they could not be safely verified.")
                     .font(.caption).foregroundStyle(.secondary)

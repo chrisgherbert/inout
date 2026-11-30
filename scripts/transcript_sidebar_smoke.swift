@@ -67,6 +67,7 @@ private struct TranscriptSidebarSmoke {
         for mode in TranscriptDisplayMode.allCases {
             try verify(mode)
         }
+        verifyCleanupProviderDefault()
         verifyCompactSearchField()
         verifyCompactAppliedHeader()
         try verifyAcceptAllAndUndo()
@@ -208,6 +209,36 @@ private struct TranscriptSidebarSmoke {
             precondition(searchField.currentEditor() === editor && editor.selectedRange == NSRange(location: 3, length: 0),
                          "Wrapping toolbar moved the search caret")
         }
+    }
+
+    @MainActor
+    private static func verifyCleanupProviderDefault() {
+        let defaults = UserDefaults.standard
+        let providerKey = SmartMarkerPreferences.providerKey
+        let legacyKey = "prefs.transcriptCleanupProviderID"
+        let savedProvider = defaults.object(forKey: providerKey)
+        let savedLegacy = defaults.object(forKey: legacyKey)
+        defer {
+            if let savedProvider { defaults.set(savedProvider, forKey: providerKey) }
+            else { defaults.removeObject(forKey: providerKey) }
+            if let savedLegacy { defaults.set(savedLegacy, forKey: legacyKey) }
+            else { defaults.removeObject(forKey: legacyKey) }
+        }
+        defaults.set(SmartMarkerProviderID.appleIntelligence.rawValue, forKey: legacyKey)
+        SmartMarkerPreferences.providerID = .claude
+        let existingWindow = WorkspaceViewModel()
+        precondition(existingWindow.transcriptCleanupProviderID == .claude,
+                     "A stale cleanup choice overrode Settings")
+        for provider in SmartMarkerProviderID.allCases {
+            existingWindow.smartMarkerProvider = provider
+            precondition(existingWindow.transcriptCleanupProviderID == provider,
+                         "Quick cleanup ignored the provider selected in Settings")
+            precondition(WorkspaceViewModel().transcriptCleanupProviderID == provider,
+                         "A new window used a stale cleanup default")
+        }
+        SmartMarkerPreferences.providerID = .gemini
+        precondition(existingWindow.transcriptCleanupProviderID == .gemini,
+                     "An existing window ignored a Settings change from another window")
     }
 
     @MainActor

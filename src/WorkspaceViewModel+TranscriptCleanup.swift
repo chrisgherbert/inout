@@ -9,14 +9,13 @@ extension WorkspaceViewModel {
         guard !isGeneratingTranscript, transcriptHasWordTimings(transcriptSegments),
               transcriptCleanup.phase != .running else { throw TranscriptCleanupError.transcriptChanged }
         let provider = try SmartMarkerProviderFactory.makeProvider(id: providerID, modelIdentifier: nil)
-        transcriptCleanupProviderID = providerID
         transcriptCleanupGlossary = glossary
         let source = transcriptSegments
         runTranscriptCleanup(automaticallyApply: automaticallyApply) { callbacks in
             try await TranscriptCleanupRunner.suggest(
                 source: source, provider: provider, glossary: glossary,
                 onProgress: callbacks.progress, onDiagnostics: callbacks.diagnostics,
-                onSkippedCorrections: callbacks.skipped
+                onSkippedCorrections: callbacks.skipped, onBlockedSection: callbacks.blocked
             )
         }
     }
@@ -68,12 +67,15 @@ extension WorkspaceViewModel {
         let edits = acceptAll ? session.edits : session.edits.filter { session.selected.contains($0.id) }
         let count = edits.count
         guard count > 0 else { return }
+        let blockedSections = session.blockedSections
+        let blockedWords = session.blockedWords
         let before = session.snapshot
         let corrected = try TranscriptCleanup.applying(edits, to: before)
         if originalTranscriptSegments == nil { originalTranscriptSegments = session.snapshot }
         transcriptSegments = corrected
         transcriptStatusText = "Applied \(count) transcript correction\(count == 1 ? "" : "s")."
         saveTranscriptToLibrary(corrected)
-        session.didApply(count: count, before: before, after: corrected, sourceID: sourceSessionID)
+        session.didApply(count: count, before: before, after: corrected, sourceID: sourceSessionID,
+                         blockedSections: blockedSections, blockedWords: blockedWords)
     }
 }

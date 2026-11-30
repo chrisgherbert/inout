@@ -59,6 +59,28 @@ final class SmartMarkerMockURLProtocol: URLProtocol {
 @main
 struct SmartMarkerSmokeTest {
     static func main() async throws {
+        if CommandLine.arguments.contains("--live-cleanup") {
+            if let unavailable = AppleSmartMarkerProvider.availabilityMessage() {
+                throw NSError(domain: "AppleCleanupSmoke", code: 1, userInfo: [NSLocalizedDescriptionKey: unavailable])
+            }
+            struct CleanupPayload: Decodable {
+                struct Edit: Decodable { let segments: [Int]; let from: String; let to: String }
+                let edits: [Edit]
+            }
+            let provider = AppleSmartMarkerProvider()
+            let entry = SmartMarkerTranscriptEntry(ordinal: 317, segmentID: UUID(), start: 0, end: 10,
+                text: "We visited New Yrok yesterday and took a train home.")
+            let output = try await provider.generateTranscriptCorrections(entries: [entry], instructions: try TranscriptCleanupInstructions.make(editableSegmentIDs: [317], glossary: "New York"), onDiagnostics: { print($0) })
+            let parsed = try JSONDecoder().decode(CleanupPayload.self, from: Data(output.utf8))
+            precondition(!parsed.edits.isEmpty, "Apple cleanup missed the supplied spelling correction")
+            for edit in parsed.edits {
+                precondition(edit.segments == [317], "Apple cleanup invented segment IDs")
+                precondition(entry.text.contains(edit.from), "Apple cleanup did not copy exact source text")
+                precondition(edit.to.contains("York"), "Apple cleanup did not correct the supplied place name")
+            }
+            print("Live Apple Intelligence cleanup passed (structured output, exact source phrase, nonzero segment ID).")
+            return
+        }
         let segments = (0..<24).map { index in
             TranscriptSegment(
                 id: UUID(),
@@ -1062,6 +1084,56 @@ struct SmartMarkerSmokeTest {
             session: mockSession
         ).listModels()
         precondition(fetchedGeminiModels == geminiModelIDs)
+        let cloudCleanupPayload = #"{"edits":[{"segments":[317],"from":"New Yrok","to":"New York"}]}"#
+        for provider in ["Claude", "Gemini"] {
+            SmartMarkerMockURLProtocol.handler = { request in
+                let body: Data
+                if let data = request.httpBody { body = data }
+                else {
+                    let stream = request.httpBodyStream!
+                    stream.open()
+                    defer { stream.close() }
+                    var data = Data()
+                    var buffer = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let count = stream.read(&buffer, maxLength: buffer.count)
+                        precondition(count >= 0)
+                        if count == 0 { break }
+                        data.append(contentsOf: buffer.prefix(count))
+                    }
+                    body = data
+                }
+                let json = try JSONSerialization.jsonObject(with: body) as! [String: Any]
+                let schema: [String: Any]
+                let envelope: [String: Any]
+                if provider == "Claude" {
+                    let config = json["output_config"] as! [String: Any]
+                    let format = config["format"] as! [String: Any]
+                    schema = format["schema"] as! [String: Any]
+                    precondition(json["system"] as? String == "Correct names.")
+                    envelope = ["content": [["type": "text", "text": cloudCleanupPayload]], "stop_reason": "end_turn"]
+                } else {
+                    let config = json["generationConfig"] as! [String: Any]
+                    schema = config["responseJsonSchema"] as! [String: Any]
+                    envelope = ["candidates": [["finishReason": "STOP", "content": ["parts": [["text": cloudCleanupPayload]]]]]]
+                }
+                precondition(schema["required"] as? [String] == ["edits"], "Cleanup used the document schema")
+                let properties = schema["properties"] as! [String: Any]
+                precondition(properties["text"] == nil)
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (response, try JSONSerialization.data(withJSONObject: envelope))
+            }
+            let output: String
+            if provider == "Claude" {
+                output = try await ClaudeMessagesClient(apiKey: "test-key", model: "claude-test", session: mockSession)
+                    .generateTranscriptCorrections(transcript: "[317] New Yrok", instructions: "Correct names.")
+            } else {
+                output = try await GeminiGenerateContentClient(apiKey: "test-key", model: "gemini-test", session: mockSession)
+                    .generateTranscriptCorrections(transcript: "[317] New Yrok", instructions: "Correct names.")
+            }
+            precondition(output == cloudCleanupPayload, "Cleanup data was wrapped or treated as a text document")
+        }
+
         SmartMarkerMockURLProtocol.handler = nil
         mockSession.invalidateAndCancel()
 
