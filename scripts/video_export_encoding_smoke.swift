@@ -86,7 +86,7 @@ struct VideoExportEncodingSmoke {
             speed: .quality,
             pass: .captionStage,
             encoder: "h264_videotoolbox",
-            options: []
+            options: ["-a53cc", "0"]
         )
         requirePlan(
             format: .mov,
@@ -102,7 +102,7 @@ struct VideoExportEncodingSmoke {
             speed: .quality,
             pass: .captionStage,
             encoder: "h264_videotoolbox",
-            options: []
+            options: ["-a53cc", "0"]
         )
 
         print("Video export encoding policy smoke test passed.")

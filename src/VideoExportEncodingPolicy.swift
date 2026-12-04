@@ -22,7 +22,9 @@ func videoExportEncodingPlan(
             : (codec == .hevc ? "hevc_videotoolbox" : "h264_videotoolbox")
         return VideoExportEncodingPlan(
             encoder: encoder,
-            options: []
+            // Copying A/53 captions through VideoToolbox can corrupt the staged
+            // H.264 stream. Burn-in gets its captions from the transcript.
+            options: encoder == "h264_videotoolbox" ? ["-a53cc", "0"] : []
         )
     }
 
