@@ -1629,7 +1629,7 @@ struct WaveformRasterLayerView: NSViewRepresentable, Equatable {
                     nsView.thumbnailLayer.add(transition, forKey: "thumbnailCrossfade")
                 }
 
-                for tile in thumbnailTiles {
+                for (index, tile) in thumbnailTiles.enumerated() {
                     let tileLayer: CALayer
                     if let existing = nsView.thumbnailTileLayersByKey[tile.cacheKey] {
                         tileLayer = existing
@@ -1649,6 +1649,7 @@ struct WaveformRasterLayerView: NSViewRepresentable, Equatable {
                         nsView.thumbnailTileLayersByKey[tile.cacheKey] = created
                         tileLayer = created
                     }
+                    tileLayer.zPosition = CGFloat(index)
                     tileLayer.contents = tile.image
                     tileLayer.opacity = 1.0
                 }

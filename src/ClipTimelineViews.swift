@@ -107,7 +107,6 @@ private final class ClipToolRuntimeState: ObservableObject {
     var lastPlaybackFollowUpdateTimestamp: CFTimeInterval = 0
     var selectionPlaybackEndSeconds: Double?
     var lastThumbnailStripRequestKey: String?
-    var lastThumbnailStripPrewarmKey: String?
     var thumbnailStripRetryRequestKey: String?
     var thumbnailStripRetryAttempts: [String: Int] = [:]
     var lastThumbnailViewportMidpointSeconds: Double?
@@ -116,21 +115,6 @@ private final class ClipToolRuntimeState: ObservableObject {
     var transcriptSidebarResizeStartWidth: CGFloat?
     var transcriptSidebarResizeStartGlobalX: CGFloat?
     var lastInteractiveSeekSeconds: Double = -1
-}
-
-private struct ThumbnailStripRequest {
-    let startSeconds: Double
-    let endSeconds: Double
-    let pixelWidth: Int
-    let pixelHeight: Int
-    let cacheKey: String
-}
-
-struct TimelineThumbnailTile {
-    let cacheKey: String
-    let image: CGImage
-    let startSeconds: Double
-    let endSeconds: Double
 }
 
 private struct ClipPlayerStageSection: View {
@@ -856,7 +840,6 @@ struct ClipToolView: View {
         runtime.thumbnailStripRetryTask?.cancel()
         runtime.thumbnailStripRetryTask = nil
         runtime.lastThumbnailStripRequestKey = nil
-        runtime.lastThumbnailStripPrewarmKey = nil
         runtime.thumbnailStripRetryRequestKey = nil
         runtime.thumbnailStripRetryAttempts.removeAll(keepingCapacity: false)
         thumbnailTiles = []
@@ -885,7 +868,7 @@ struct ClipToolView: View {
         sourceURL: URL,
         scale: CGFloat,
         scrollDirection: Int
-    ) -> (display: [ThumbnailStripRequest], prewarm: [ThumbnailStripRequest], requestKey: String)? {
+    ) -> (display: [ThumbnailStripRequest], prewarm: () -> [ThumbnailStripRequest], requestKey: String)? {
         guard visibleEndSeconds > visibleStartSeconds,
               totalDurationSeconds > 0,
               timelineInteractiveWidth > 0,
@@ -918,41 +901,20 @@ struct ClipToolView: View {
         let displayRequests = (displayFirstIndex...displayLastIndex).compactMap(request(for:))
         guard !displayRequests.isEmpty else { return nil }
 
-        let visibleCenterIndex = Double(firstVisibleIndex + lastVisibleIndex) * 0.5
-        var prewarmIndices: [Int] = []
-        prewarmIndices.reserveCapacity(max(0, totalTileCount - displayRequests.count))
-
-        for index in 0..<totalTileCount where index < displayFirstIndex || index > displayLastIndex {
-            prewarmIndices.append(index)
-        }
-
-        prewarmIndices.sort { lhs, rhs in
-            let lhsDistance = abs(Double(lhs) - visibleCenterIndex)
-            let rhsDistance = abs(Double(rhs) - visibleCenterIndex)
-            if abs(lhsDistance - rhsDistance) > 0.001 {
-                return lhsDistance < rhsDistance
-            }
-
-            if scrollDirection > 0 {
-                let lhsAhead = lhs > lastVisibleIndex
-                let rhsAhead = rhs > lastVisibleIndex
-                if lhsAhead != rhsAhead {
-                    return lhsAhead
-                }
-            } else if scrollDirection < 0 {
-                let lhsBehind = lhs < firstVisibleIndex
-                let rhsBehind = rhs < firstVisibleIndex
-                if lhsBehind != rhsBehind {
-                    return lhsBehind
-                }
-            }
-
-            return lhs < rhs
-        }
-
-        let prewarmRequests = prewarmIndices.compactMap(request(for:))
         let requestKey = displayRequests.map(\.cacheKey).joined(separator: "|")
-        return (displayRequests, prewarmRequests, requestKey)
+        let cache = model.timelineThumbnailCache
+        let prewarm = {
+            timelineThumbnailPrewarmRequests(
+                display: displayFirstIndex...displayLastIndex,
+                tileCount: totalTileCount,
+                scrollDirection: scrollDirection
+            ) { index -> ThumbnailStripRequest? in
+                guard let tile = request(for: index),
+                      !cache.containsStrip(tile.cacheKey) else { return nil }
+                return tile
+            }
+        }
+        return (displayRequests, prewarm, requestKey)
     }
 
     private func makeThumbnailStripRequest(
@@ -979,104 +941,28 @@ struct ClipToolView: View {
         )
     }
 
-    private func mergedThumbnailTiles(
-        _ existing: [TimelineThumbnailTile],
-        with incoming: [TimelineThumbnailTile]
-    ) -> [TimelineThumbnailTile] {
-        guard !incoming.isEmpty else { return existing }
-        var tilesByKey: [String: TimelineThumbnailTile] = [:]
-        tilesByKey.reserveCapacity(existing.count + incoming.count)
-        for tile in existing {
-            tilesByKey[tile.cacheKey] = tile
-        }
-        for tile in incoming {
-            tilesByKey[tile.cacheKey] = tile
-        }
-        return tilesByKey.values.sorted { lhs, rhs in
-            if abs(lhs.startSeconds - rhs.startSeconds) > 0.0001 {
-                return lhs.startSeconds < rhs.startSeconds
-            }
-            return lhs.cacheKey < rhs.cacheKey
-        }
-    }
-
-    private func thumbnailTilesMatchingCurrentScale(
-        _ tiles: [TimelineThumbnailTile],
-        requests: [ThumbnailStripRequest]
-    ) -> [TimelineThumbnailTile] {
-        guard let reference = requests.first else { return [] }
-        let referenceDuration = max(0.0001, reference.endSeconds - reference.startSeconds)
-        let expectedPixelsPerSecond = Double(reference.pixelWidth) / referenceDuration
-        return tiles.filter { tile in
-            let tileDuration = max(0.0001, tile.endSeconds - tile.startSeconds)
-            let tilePixelsPerSecond = Double(tile.image.width) / tileDuration
-            let densityDifference = abs(tilePixelsPerSecond - expectedPixelsPerSecond) / max(1, expectedPixelsPerSecond)
-            return tile.image.height == reference.pixelHeight && densityDifference < 0.02
-        }
-    }
-
     private func scheduleThumbnailTilePrewarm(
         requests: [ThumbnailStripRequest],
-        anchorRequestKey: String,
         sourceURL: URL
     ) {
         runtime.thumbnailStripPrewarmTask?.cancel()
         runtime.thumbnailStripPrewarmTask = nil
-        runtime.lastThumbnailStripPrewarmKey = nil
-
         guard !requests.isEmpty else { return }
 
-        let uncachedRequests = requests
-            .filter { model.timelineThumbnailStripImageFromCache(forKey: $0.cacheKey) == nil }
-            .prefix(80)
-        guard !uncachedRequests.isEmpty else { return }
-
-        runtime.lastThumbnailStripPrewarmKey = anchorRequestKey
         let totalDuration = totalDurationSeconds
-
-        runtime.thumbnailStripPrewarmTask = Task.detached(priority: .utility) { [model] in
-            let batchSize = 3
-            var nextBatchStart = 0
-
-            while nextBatchStart < uncachedRequests.count {
+        let cache = model.timelineThumbnailCache
+        runtime.thumbnailStripPrewarmTask = Task.detached(priority: .utility) {
+            // Avoid opening new decoders for every intermediate viewport during a drag.
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            for start in stride(from: 0, to: requests.count, by: 2) {
                 guard !Task.isCancelled else { return }
-
-                let batchEnd = min(uncachedRequests.count, nextBatchStart + batchSize)
-                let batch = Array(uncachedRequests[nextBatchStart..<batchEnd])
-                nextBatchStart = batchEnd
-
-                await withTaskGroup(of: (ThumbnailStripRequest, CGImage?).self) { group in
-                    for request in batch {
+                await withTaskGroup(of: Void.self) { group in
+                    for request in requests[start...].prefix(2) {
                         group.addTask {
-                            guard !Task.isCancelled else { return (request, nil) }
-
-                            let alreadyCached = await MainActor.run {
-                                model.timelineThumbnailStripImageFromCache(forKey: request.cacheKey) != nil
-                            }
-                            if alreadyCached {
-                                return (request, nil)
-                            }
-
-                            let image = await generateTimelineThumbnailStripImage(
-                                fileURL: sourceURL,
-                                visibleStartSeconds: request.startSeconds,
-                                visibleEndSeconds: request.endSeconds,
-                                totalDurationSeconds: totalDuration,
-                                pixelWidth: request.pixelWidth,
-                                pixelHeight: request.pixelHeight,
-                                shouldCancel: { Task.isCancelled }
-                            )
-                            return (request, image)
-                        }
-                    }
-
-                    for await (request, image) in group {
-                        guard !Task.isCancelled else { return }
-                        guard let image else { continue }
-                        await MainActor.run {
-                            if model.timelineThumbnailStripImageFromCache(forKey: request.cacheKey) == nil {
-                                model.cacheTimelineThumbnailStripImage(image, forKey: request.cacheKey)
-                            }
+                            guard !Task.isCancelled, !cache.containsStrip(request.cacheKey),
+                                  let image = await request.render(sourceURL, duration: totalDuration, cache: cache),
+                                  !Task.isCancelled else { return }
+                            cache.prefetched.insert(image, forKey: request.cacheKey)
                         }
                     }
                 }
@@ -1114,8 +1000,9 @@ struct ClipToolView: View {
             return
         }
 
-        if runtime.lastThumbnailStripRequestKey == tilePlan.requestKey,
-           isThumbnailStripLoading {
+        // The layer updates tile positions on every pan. Only reschedule when
+        // the requested tiles change. Explicit retries clear the key first.
+        if runtime.lastThumbnailStripRequestKey == tilePlan.requestKey {
             return
         }
 
@@ -1130,48 +1017,35 @@ struct ClipToolView: View {
 
         runtime.lastThumbnailStripRequestKey = tilePlan.requestKey
 
-        let cachedDisplayTiles = tilePlan.display.compactMap { request -> TimelineThumbnailTile? in
-            guard let image = model.timelineThumbnailStripImageFromCache(forKey: request.cacheKey) else { return nil }
-            return TimelineThumbnailTile(
-                cacheKey: request.cacheKey,
-                image: image,
-                startSeconds: request.startSeconds,
-                endSeconds: request.endSeconds
-            )
-        }
+        // Cancel stale work even on a cache hit. A completed task also holds
+        // its returned images until the task handle is released.
+        runtime.thumbnailStripDebounceTask?.cancel()
+        runtime.thumbnailStripDebounceTask = nil
+        runtime.thumbnailStripTask?.cancel()
+        runtime.thumbnailStripTask = nil
+        runtime.thumbnailStripPrewarmTask?.cancel()
+        runtime.thumbnailStripPrewarmTask = nil
 
-        let mergedCachedDisplayTiles = mergedThumbnailTiles(thumbnailTiles, with: cachedDisplayTiles)
-        if mergedCachedDisplayTiles.map(\.cacheKey) != thumbnailTiles.map(\.cacheKey) {
-            thumbnailTiles = mergedCachedDisplayTiles
+        let cache = model.timelineThumbnailCache
+        let cachedDisplayTiles = tilePlan.display.compactMap { request in
+            cache.strip(forKey: request.cacheKey).map { request.tile($0) }
+        }
+        let display = timelineThumbnailDisplayTiles(
+            requests: tilePlan.display, available: cachedDisplayTiles, previous: thumbnailTiles
+        )
+        if display.map(\.cacheKey) != thumbnailTiles.map(\.cacheKey) {
+            thumbnailTiles = display
             thumbnailTilesRevision &+= 1
         }
 
-        let allDisplayTilesCached = cachedDisplayTiles.count == tilePlan.display.count
-        if allDisplayTilesCached {
-            let finalizedTiles = thumbnailTilesMatchingCurrentScale(
-                mergedCachedDisplayTiles,
-                requests: tilePlan.display
-            )
-            if finalizedTiles.map(\.cacheKey) != thumbnailTiles.map(\.cacheKey) {
-                thumbnailTiles = finalizedTiles
-                thumbnailTilesRevision &+= 1
-            }
+        if cachedDisplayTiles.count == tilePlan.display.count {
             isThumbnailStripLoading = false
             runtime.thumbnailStripRetryAttempts[tilePlan.requestKey] = nil
             runtime.thumbnailStripRetryRequestKey = nil
-            scheduleThumbnailTilePrewarm(
-                requests: tilePlan.prewarm,
-                anchorRequestKey: tilePlan.requestKey,
-                sourceURL: sourceURL
-            )
+            scheduleThumbnailTilePrewarm(requests: tilePlan.prewarm(), sourceURL: sourceURL)
             return
         }
 
-        runtime.thumbnailStripDebounceTask?.cancel()
-        runtime.thumbnailStripTask?.cancel()
-        runtime.thumbnailStripPrewarmTask?.cancel()
-        runtime.thumbnailStripPrewarmTask = nil
-        runtime.lastThumbnailStripPrewarmKey = nil
         isThumbnailStripLoading = true
 
         let requests = tilePlan.display
@@ -1185,63 +1059,29 @@ struct ClipToolView: View {
             }
             guard !Task.isCancelled else { return }
 
-            runtime.thumbnailStripTask?.cancel()
-            runtime.thumbnailStripTask = Task.detached(priority: .utility) { [model] in
+            let task = Task.detached(priority: .utility) { () -> [TimelineThumbnailTile] in
                 var tiles: [TimelineThumbnailTile] = []
-                tiles.reserveCapacity(requests.count)
-
                 for request in requests {
                     guard !Task.isCancelled else { return [] }
-
-                    let cachedImage = await MainActor.run {
-                        model.timelineThumbnailStripImageFromCache(forKey: request.cacheKey)
+                    if let image = cache.strip(forKey: request.cacheKey) {
+                        tiles.append(request.tile(image))
+                    } else if let image = await request.render(sourceURL, duration: totalDuration, cache: cache) {
+                        guard !Task.isCancelled else { return [] }
+                        cache.strips.insert(image, forKey: request.cacheKey)
+                        tiles.append(request.tile(image))
                     }
-
-                    if let cachedImage {
-                        tiles.append(
-                            TimelineThumbnailTile(
-                                cacheKey: request.cacheKey,
-                                image: cachedImage,
-                                startSeconds: request.startSeconds,
-                                endSeconds: request.endSeconds
-                            )
-                        )
-                        continue
-                    }
-
-                    guard let image = await generateTimelineThumbnailStripImage(
-                        fileURL: sourceURL,
-                        visibleStartSeconds: request.startSeconds,
-                        visibleEndSeconds: request.endSeconds,
-                        totalDurationSeconds: totalDuration,
-                        pixelWidth: request.pixelWidth,
-                        pixelHeight: request.pixelHeight,
-                        shouldCancel: { Task.isCancelled }
-                    ) else {
-                        continue
-                    }
-
-                    await MainActor.run {
-                        model.cacheTimelineThumbnailStripImage(image, forKey: request.cacheKey)
-                    }
-
-                    tiles.append(
-                        TimelineThumbnailTile(
-                            cacheKey: request.cacheKey,
-                            image: image,
-                            startSeconds: request.startSeconds,
-                            endSeconds: request.endSeconds
-                        )
-                    )
                 }
-
                 return tiles
             }
-
-            let tiles = await runtime.thumbnailStripTask?.value ?? []
-            guard !Task.isCancelled, runtime.lastThumbnailStripRequestKey == requestKey else { return }
-
-            thumbnailTiles = mergedThumbnailTiles(thumbnailTiles, with: tiles)
+            runtime.thumbnailStripTask = task
+            let tiles = await task.value
+            guard !Task.isCancelled, runtime.lastThumbnailStripRequestKey == requestKey,
+                  model.timelineThumbnailCache === cache else { return }
+            runtime.thumbnailStripTask = nil
+            runtime.thumbnailStripDebounceTask = nil
+            thumbnailTiles = timelineThumbnailDisplayTiles(
+                requests: requests, available: tiles, previous: thumbnailTiles
+            )
             thumbnailTilesRevision &+= 1
             thumbnailStripImage = nil
             thumbnailStripShouldCrossfade = false
@@ -1278,17 +1118,7 @@ struct ClipToolView: View {
             runtime.thumbnailStripRetryAttempts[requestKey] = nil
             runtime.thumbnailStripRetryRequestKey = nil
 
-            let finalizedTiles = thumbnailTilesMatchingCurrentScale(thumbnailTiles, requests: requests)
-            if finalizedTiles.map(\.cacheKey) != thumbnailTiles.map(\.cacheKey) {
-                thumbnailTiles = finalizedTiles
-                thumbnailTilesRevision &+= 1
-            }
-
-            scheduleThumbnailTilePrewarm(
-                requests: tilePlan.prewarm,
-                anchorRequestKey: requestKey,
-                sourceURL: sourceURL
-            )
+            scheduleThumbnailTilePrewarm(requests: tilePlan.prewarm(), sourceURL: sourceURL)
         }
     }
 
@@ -3328,6 +3158,7 @@ struct ClipToolView: View {
             runtime.thumbnailStripDebounceTask?.cancel()
             runtime.thumbnailStripPrewarmTask?.cancel()
             runtime.thumbnailStripRetryTask?.cancel()
+            runtime.lastThumbnailStripRequestKey = nil
             stopManualViewportPan()
             stopClipBoundaryVisualSmoothing()
             isClipBoundaryDragActive = false

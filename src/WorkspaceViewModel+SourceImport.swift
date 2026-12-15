@@ -6,8 +6,7 @@ extension WorkspaceViewModel {
     private func clearSourceScopedCachesAndQueues() {
         waveformCache.removeAll(keepingCapacity: false)
         waveformCacheOrder.removeAll(keepingCapacity: false)
-        timelineThumbnailStripCache.removeAll(keepingCapacity: false)
-        timelineThumbnailStripCacheOrder.removeAll(keepingCapacity: false)
+        timelineThumbnailCache = TimelineThumbnailCache()
         clearQueuedJobs()
     }
 

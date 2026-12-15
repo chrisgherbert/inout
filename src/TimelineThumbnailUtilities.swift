@@ -2,34 +2,155 @@ import AVFoundation
 import CoreGraphics
 import Foundation
 
-private final class CachedTimelineThumbnailFrameBox {
-    let image: CGImage
+// Walk outward from the padded display range. At equal distance prefer
+// the direction of travel. Stay within two more viewports on each side,
+// even if every nearby tile is cached, to avoid evicting the working set.
+func timelineThumbnailPrewarmRequests<Request>(
+    display: ClosedRange<Int>,
+    tileCount: Int,
+    scrollDirection: Int,
+    uncachedRequest: (Int) -> Request?
+) -> [Request] {
+    var requests: [Request] = []
+    for distance in 1...8 {
+        let left = display.lowerBound - distance
+        let right = display.upperBound + distance
+        let first = scrollDirection > 0 ? right : left
+        let second = scrollDirection > 0 ? left : right
+        for index in [first, second] where index >= 0 && index < tileCount {
+            if let request = uncachedRequest(index) {
+                requests.append(request)
+            }
+        }
+    }
+    return requests
+}
 
-    init(image: CGImage) {
-        self.image = image
+// Each source gets its own caches. An old decoder can finish after a source
+// switch without repopulating the new source's cache, even at the same URL.
+final class TimelineThumbnailCache: Sendable {
+    let strips = ThumbnailImageCache(byteLimit: 24 * 1_024 * 1_024, countLimit: 384)
+    let prefetched = ThumbnailImageCache(byteLimit: 4 * 1_024 * 1_024, countLimit: 16)
+    let frames = ThumbnailImageCache(byteLimit: 16 * 1_024 * 1_024, countLimit: 192)
+
+    func containsStrip(_ key: String) -> Bool {
+        strips.contains(key) || prefetched.contains(key)
+    }
+
+    // Speculative decodes cannot displace strips the user actually visited.
+    func strip(forKey key: String) -> CGImage? {
+        if let image = strips.image(forKey: key) { return image }
+        guard let image = prefetched.remove(key) else { return nil }
+        strips.insert(image, forKey: key)
+        return image
     }
 }
 
-private enum TimelineThumbnailFrameCache {
-    static let shared: NSCache<NSString, CachedTimelineThumbnailFrameBox> = {
-        let cache = NSCache<NSString, CachedTimelineThumbnailFrameBox>()
-        cache.countLimit = 640
-        cache.totalCostLimit = 96 * 1024 * 1024
-        return cache
-    }()
+// The UI and concurrent decoder tasks share immutable CGImages. All mutable
+// state is protected by the lock. Costs include bitmap row padding.
+final class ThumbnailImageCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private let byteLimit: Int
+    private let countLimit: Int
+    private var images: [String: CGImage] = [:]
+    private var order: [String] = []
+    private var bytes = 0
 
-    static func image(forKey key: String) -> CGImage? {
-        shared.object(forKey: key as NSString)?.image
+    init(byteLimit: Int, countLimit: Int) {
+        self.byteLimit = byteLimit
+        self.countLimit = countLimit
     }
 
-    static func insert(_ image: CGImage, forKey key: String) {
-        let estimatedCost = max(1, image.width * image.height * 4)
-        shared.setObject(
-            CachedTimelineThumbnailFrameBox(image: image),
-            forKey: key as NSString,
-            cost: estimatedCost
+    var byteCount: Int { lock.withLock { bytes } }
+
+    func contains(_ key: String) -> Bool {
+        lock.withLock { images[key] != nil }
+    }
+
+    func image(forKey key: String) -> CGImage? {
+        lock.withLock {
+            guard let image = images[key] else { return nil }
+            order.removeAll { $0 == key }
+            order.append(key)
+            return image
+        }
+    }
+
+    func remove(_ key: String) -> CGImage? {
+        lock.withLock {
+            guard let image = images.removeValue(forKey: key) else { return nil }
+            order.removeAll { $0 == key }
+            bytes -= image.bytesPerRow * image.height
+            return image
+        }
+    }
+
+    func insert(_ image: CGImage, forKey key: String) {
+        let cost = image.bytesPerRow * image.height
+        lock.withLock {
+            if let old = images.removeValue(forKey: key) {
+                bytes -= old.bytesPerRow * old.height
+                order.removeAll { $0 == key }
+            }
+            guard countLimit > 0, cost <= byteLimit else { return }
+            while bytes + cost > byteLimit || order.count >= countLimit {
+                let oldest = order.removeFirst()
+                if let removed = images.removeValue(forKey: oldest) {
+                    bytes -= removed.bytesPerRow * removed.height
+                }
+            }
+            images[key] = image
+            order.append(key)
+            bytes += cost
+        }
+    }
+}
+
+struct ThumbnailStripRequest {
+    let startSeconds: Double
+    let endSeconds: Double
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let cacheKey: String
+}
+
+struct TimelineThumbnailTile {
+    let cacheKey: String
+    let image: CGImage
+    let startSeconds: Double
+    let endSeconds: Double
+}
+
+extension ThumbnailStripRequest {
+    func tile(_ image: CGImage) -> TimelineThumbnailTile {
+        TimelineThumbnailTile(cacheKey: cacheKey, image: image, startSeconds: startSeconds, endSeconds: endSeconds)
+    }
+
+    func render(_ url: URL, duration: Double, cache: TimelineThumbnailCache) async -> CGImage? {
+        await generateTimelineThumbnailStripImage(
+            fileURL: url, visibleStartSeconds: startSeconds, visibleEndSeconds: endSeconds,
+            totalDurationSeconds: duration, pixelWidth: pixelWidth, pixelHeight: pixelHeight,
+            frameCache: cache.frames, shouldCancel: { Task.isCancelled }
         )
     }
+}
+
+// Only keep old imagery where it fills a pending request. Cap that fallback
+// at one additional display set, even across repeated unfinished zooms.
+func timelineThumbnailDisplayTiles(
+    requests: [ThumbnailStripRequest],
+    available: [TimelineThumbnailTile],
+    previous: [TimelineThumbnailTile]
+) -> [TimelineThumbnailTile] {
+    let ready = Set(available.map(\.cacheKey))
+    let missing = requests.filter { !ready.contains($0.cacheKey) }
+    guard !missing.isEmpty else { return available }
+    let fallback = previous.filter { tile in
+        !ready.contains(tile.cacheKey) && missing.contains {
+            $0.endSeconds > tile.startSeconds && $0.startSeconds < tile.endSeconds
+        }
+    }
+    return Array(fallback.suffix(requests.count)) + available
 }
 
 func timelineThumbnailStripCacheKey(
@@ -234,6 +355,7 @@ func generateTimelineThumbnailStripImage(
     totalDurationSeconds: Double,
     pixelWidth: Int,
     pixelHeight: Int,
+    frameCache: ThumbnailImageCache? = nil,
     shouldCancel: @escaping @Sendable () -> Bool = { false }
 ) async -> CGImage? {
     guard pixelWidth > 0, pixelHeight > 0, totalDurationSeconds > 0 else { return nil }
@@ -293,19 +415,20 @@ func generateTimelineThumbnailStripImage(
         let fraction = (Double(index) + 0.5) / Double(tileCount)
         let requestedSeconds = safeVisibleStart + (visibleDuration * fraction)
         let clampedSeconds = max(0, min(requestedSeconds, safeEndTime))
+        // Use the same quantized timestamp for lookup and insertion.
+        let requestTime = CMTime(seconds: clampedSeconds, preferredTimescale: 600)
         let frameCacheKey = timelineThumbnailFrameCacheKey(
             for: fileURL,
-            requestedSeconds: clampedSeconds,
+            requestedSeconds: CMTimeGetSeconds(requestTime),
             bucketSeconds: frameReuseBucketSeconds,
             decodeMaximumSize: decodeMaximumSize
         )
 
-        if let cached = TimelineThumbnailFrameCache.image(forKey: frameCacheKey) {
+        if let cached = frameCache?.image(forKey: frameCacheKey) {
             images[index] = cached
             continue
         }
 
-        let requestTime = CMTime(seconds: clampedSeconds, preferredTimescale: 600)
         uncachedTimes.append(requestTime)
         uncachedIndices.append(index)
     }
@@ -317,6 +440,7 @@ func generateTimelineThumbnailStripImage(
             shouldCancel: shouldCancel
         )
 
+        guard !shouldCancel() else { return nil }
         for (batchIndex, image) in strictImages.enumerated() {
             guard batchIndex < uncachedIndices.count else { continue }
             let targetIndex = uncachedIndices[batchIndex]
@@ -330,7 +454,7 @@ func generateTimelineThumbnailStripImage(
             )
 
             if let image {
-                TimelineThumbnailFrameCache.insert(image, forKey: frameCacheKey)
+                frameCache?.insert(image, forKey: frameCacheKey)
                 images[targetIndex] = image
             }
         }
@@ -355,7 +479,7 @@ func generateTimelineThumbnailStripImage(
 
             let image = try? fallbackGenerator.copyCGImage(at: requestedTime, actualTime: nil)
             if let image {
-                TimelineThumbnailFrameCache.insert(image, forKey: frameCacheKey)
+                frameCache?.insert(image, forKey: frameCacheKey)
                 images[targetIndex] = image
             }
         }
