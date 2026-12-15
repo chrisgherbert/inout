@@ -381,33 +381,43 @@ func generateWaveformSamples(
     }
     controller.terminateIfCancelled(process)
 
-    let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
-    guard !controller.cancellationRequested,
-          process.terminationStatus == 0,
-          data.count >= MemoryLayout<Float>.stride else {
+    let input = outputPipe.fileHandleForReading
+    let expectedFrameCount = max(1, Int((durationSeconds * Double(sampleRate)).rounded(.up)))
+    var peaks = Array(repeating: 0.0, count: sampleCount)
+    var frameIndex = 0
+    var pending = Data()
+    let stride = MemoryLayout<Float>.stride
+    do {
+        while let chunk = try input.read(upToCount: 64 * 1024), !chunk.isEmpty {
+            // Drain the pipe while a cancelled decoder shuts down.
+            if controller.cancellationRequested { continue }
+            pending.append(chunk)
+            let consumed = pending.count - pending.count % stride
+            pending.withUnsafeBytes { bytes in
+                for offset in Swift.stride(from: 0, to: consumed, by: stride) {
+                    let value = Double(abs(bytes.loadUnaligned(fromByteOffset: offset, as: Float.self)))
+                    let bucket = min(sampleCount - 1, (frameIndex * sampleCount) / expectedFrameCount)
+                    if value.isFinite {
+                        peaks[bucket] = max(peaks[bucket], value)
+                    }
+                    frameIndex += 1
+                }
+            }
+            // A pipe read can end partway through a Float.
+            pending = Data(pending.suffix(pending.count - consumed))
+        }
+    } catch {
+        try? input.close()
+        if process.isRunning { process.terminate() }
+        process.waitUntilExit()
         return []
     }
-
-    var peaks = Array(repeating: 0.0, count: sampleCount)
-    let expectedFrameCount = max(1, Int((durationSeconds * Double(sampleRate)).rounded(.up)))
-
-    data.withUnsafeBytes { rawBuffer in
-        let samples = rawBuffer.bindMemory(to: Float.self)
-        for index in samples.indices {
-            if index.isMultiple(of: 4_096), controller.cancellationRequested { return }
-            let bucket = min(sampleCount - 1, (index * sampleCount) / expectedFrameCount)
-            let value = Double(abs(samples[index]))
-            if value.isFinite {
-                peaks[bucket] = max(peaks[bucket], value)
-            }
-        }
-    }
-
-    guard !controller.cancellationRequested else { return [] }
+    process.waitUntilExit()
+    guard !controller.cancellationRequested, process.terminationStatus == 0, frameIndex > 0 else { return [] }
     let maximumPeak = peaks.max() ?? 0
     guard maximumPeak > 0 else { return peaks }
-    return peaks.map { $0 / maximumPeak }
+    for index in peaks.indices { peaks[index] /= maximumPeak }
+    return peaks
 }
 
 private func blackPixelRatio(
