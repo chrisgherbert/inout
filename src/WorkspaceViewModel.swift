@@ -889,6 +889,7 @@ final class WorkspaceViewModel: ObservableObject {
     var analyzeProgress: Double {
         get { activityPresentation.analyzeProgress }
         set {
+            guard activityPresentation.analyzeProgress != newValue else { return }
             activityPresentation.analyzeProgress = newValue
             updateDockProgressIndicator()
         }
@@ -896,12 +897,16 @@ final class WorkspaceViewModel: ObservableObject {
 
     var analyzeStatusText: String {
         get { activityPresentation.analyzeStatusText }
-        set { activityPresentation.analyzeStatusText = newValue }
+        set {
+            guard activityPresentation.analyzeStatusText != newValue else { return }
+            activityPresentation.analyzeStatusText = newValue
+        }
     }
 
     var exportProgress: Double {
         get { activityPresentation.exportProgress }
         set {
+            guard activityPresentation.exportProgress != newValue else { return }
             activityPresentation.exportProgress = newValue
             updateDockProgressIndicator()
         }
@@ -909,12 +914,18 @@ final class WorkspaceViewModel: ObservableObject {
 
     var exportStatusText: String {
         get { activityPresentation.exportStatusText }
-        set { activityPresentation.exportStatusText = newValue }
+        set {
+            guard activityPresentation.exportStatusText != newValue else { return }
+            activityPresentation.exportStatusText = newValue
+        }
     }
 
     var uiMessage: String {
         get { activityPresentation.uiMessage }
-        set { activityPresentation.uiMessage = newValue }
+        set {
+            guard activityPresentation.uiMessage != newValue else { return }
+            activityPresentation.uiMessage = newValue
+        }
     }
 
     var lastActivityState: ActivityState {

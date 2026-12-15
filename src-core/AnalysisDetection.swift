@@ -195,6 +195,7 @@ private func detectBlackFramesWithFFmpeg(
     ]
 
     let process = Process()
+    process.qualityOfService = .utility
     process.executableURL = ffmpegURL
     process.arguments = arguments
 
@@ -418,6 +419,7 @@ func detectAudioSilenceSegments(
     var inSilence = false
     var currentStart = 0.0
     var lastTimestamp = 0.0
+    var nextProgressUpdate = ContinuousClock.now
 
     while let sampleBuffer = output.copyNextSampleBuffer() {
         if shouldCancel() {
@@ -481,7 +483,9 @@ func detectAudioSilenceSegments(
             }
         }
 
-        if let safeDuration {
+        // Audio buffers can arrive much faster than the UI can display progress.
+        if let safeDuration, ContinuousClock.now >= nextProgressUpdate {
+            nextProgressUpdate = .now + .milliseconds(100)
             progressHandler(min(0.99, max(0, lastTimestamp / safeDuration)))
         }
     }

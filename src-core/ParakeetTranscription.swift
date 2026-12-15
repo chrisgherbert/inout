@@ -129,6 +129,7 @@ private func runSynchronousProcess(
     onOutputLine: @escaping @Sendable (String, String) -> Void = { _, _ in }
 ) -> Result<(stdout: String, stderr: String), DetectionError> {
     let process = Process()
+    process.qualityOfService = .utility
     process.executableURL = executableURL
     process.arguments = arguments
 

@@ -331,6 +331,7 @@ extension WorkspaceViewModel {
         return await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
             let process = Process()
             process.executableURL = executableURL
+            process.qualityOfService = .utility
             process.arguments = ffmpegArguments
 
             let stderr = Pipe()

@@ -133,8 +133,9 @@ final class DockProgressController {
         let clamped = min(max(progress, 0), 1)
         guard let rootView, let iconView, let trackView, let fillView else { return }
 
-        iconView.image = NSApp.applicationIconImage
-        let width = max(2, trackView.bounds.width * CGFloat(clamped))
+        let width = max(2, (trackView.bounds.width * CGFloat(clamped)).rounded())
+        guard !active || width != fillView.frame.width else { return }
+        if !active { iconView.image = NSApp.applicationIconImage }
         fillView.frame = NSRect(x: 0, y: 0, width: width, height: trackView.bounds.height)
 
         if !active {

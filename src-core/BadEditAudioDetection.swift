@@ -45,6 +45,7 @@ func detectBadEditAudioIssues(
     var smoothedJump = 0.01
     var lastIssueTime = -Double.greatestFiniteMagnitude
     var lastTimestamp = 0.0
+    var nextProgressUpdate = ContinuousClock.now
 
     while let sampleBuffer = output.copyNextSampleBuffer() {
         if shouldCancel() {
@@ -126,7 +127,9 @@ func detectBadEditAudioIssues(
             lastTimestamp = sampleTime
         }
 
-        if let safeDuration {
+        // Audio buffers can arrive much faster than the UI can display progress.
+        if let safeDuration, ContinuousClock.now >= nextProgressUpdate {
+            nextProgressUpdate = .now + .milliseconds(100)
             progressHandler(min(0.99, max(0, lastTimestamp / safeDuration)))
         }
     }
