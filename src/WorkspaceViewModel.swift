@@ -85,14 +85,22 @@ final class WorkspaceViewModel: ObservableObject {
     var transcriptCleanupProviderID: SmartMarkerProviderID { SmartMarkerPreferences.providerID }
     var transcriptCleanupGlossary = ""
     @Published var originalTranscriptSegments: [TranscriptSegment]?
-    @Published var transcriptSegments: [TranscriptSegment] = [] {
-        didSet {
+    // Stream previews through the source presentation. Workspace commands
+    // observe generation start/end and still receive edits made while idle.
+    var transcriptSegments: [TranscriptSegment] {
+        get { sourcePresentation.transcriptSegments }
+        set {
+            if !isGeneratingTranscript { objectWillChange.send() }
             transcriptCleanup.reset()
-            sourcePresentation.transcriptSegments = transcriptSegments
+            sourcePresentation.transcriptSegments = newValue
         }
     }
-    @Published var transcriptStatusText: String = "No transcript generated yet." {
-        didSet { sourcePresentation.transcriptStatusText = transcriptStatusText }
+    var transcriptStatusText: String {
+        get { sourcePresentation.transcript.statusText }
+        set {
+            guard newValue != sourcePresentation.transcript.statusText else { return }
+            sourcePresentation.transcript.statusText = newValue
+        }
     }
     @Published var hasCachedTranscript = false {
         didSet { sourcePresentation.hasCachedTranscript = hasCachedTranscript }
@@ -543,8 +551,6 @@ final class WorkspaceViewModel: ObservableObject {
         sourcePresentation.sourceSessionID = sourceSessionID
         sourcePresentation.analysis = analysis
         sourcePresentation.sourceInfo = sourceInfo
-        sourcePresentation.transcriptSegments = transcriptSegments
-        sourcePresentation.transcriptStatusText = transcriptStatusText
         sourcePresentation.hasCachedTranscript = hasCachedTranscript
         sourcePresentation.isGeneratingTranscript = isGeneratingTranscript
 

@@ -142,11 +142,9 @@ private struct ClipPlayerStageSection: View {
     let canShowClipTranscriptSidebar: Bool
     let clipTranscriptSidebarWidth: CGFloat
     let sourcePresentation: SourcePresentationModel
-    let transcriptRevision: Int
     let timecodeDisplayStyle: TimecodeFormatConfiguration
     let timecodeFrameRate: Double?
     let timecodeMediaDuration: Double?
-    let transcriptStatusText: String
     let canGenerateTranscript: Bool
     let isGeneratingTranscript: Bool
     let hasAudioTrack: Bool
@@ -301,6 +299,7 @@ private struct ClipPlayerStageSection: View {
                             timecodeMediaDuration: timecodeMediaDuration,
                             playbackPresentation: transcriptPlaybackPresentation,
                             sourcePresentation: sourcePresentation,
+                            transcript: sourcePresentation.transcript,
                             canGenerateTranscript: canGenerateTranscript,
                             hasAudioTrack: hasAudioTrack,
                             isPlaying: isPlaying,
@@ -380,11 +379,9 @@ extension ClipPlayerStageSection: Equatable {
         lhs.showsClipTranscriptSidebar == rhs.showsClipTranscriptSidebar &&
         lhs.canShowClipTranscriptSidebar == rhs.canShowClipTranscriptSidebar &&
         lhs.clipTranscriptSidebarWidth == rhs.clipTranscriptSidebarWidth &&
-        lhs.transcriptRevision == rhs.transcriptRevision &&
         lhs.timecodeDisplayStyle == rhs.timecodeDisplayStyle &&
         lhs.timecodeFrameRate == rhs.timecodeFrameRate &&
         lhs.timecodeMediaDuration == rhs.timecodeMediaDuration &&
-        lhs.transcriptStatusText == rhs.transcriptStatusText &&
         lhs.canGenerateTranscript == rhs.canGenerateTranscript &&
         lhs.isGeneratingTranscript == rhs.isGeneratingTranscript &&
         lhs.hasAudioTrack == rhs.hasAudioTrack &&
@@ -1488,7 +1485,7 @@ struct ClipToolView: View {
         _ segments: [TranscriptSegment],
         mode: TranscriptDisplayMode? = nil
     ) {
-        let displayRows = makeTranscriptDisplayRowsWithLookup(
+        let displayRows = runtime.transcriptPlaybackPresentation.rows(
             from: segments,
             mode: mode ?? model.transcriptDisplayMode,
             timecodeStyle: timecodeDisplayStyle,
@@ -1496,9 +1493,8 @@ struct ClipToolView: View {
             mediaDuration: timecodeMediaDuration
         )
         runtime.transcriptPlaybackPresentation.configure(
-            displayRows: displayRows.rows
+            displayRows: displayRows, at: displayedPlayheadSeconds
         )
-        syncClipTranscriptSidebarTimeIfNeeded(displayedPlayheadSeconds, force: true)
     }
 
     private func togglePlayback() {
@@ -2539,11 +2535,9 @@ struct ClipToolView: View {
                 canShowClipTranscriptSidebar: canShowClipTranscriptSidebar,
                 clipTranscriptSidebarWidth: clipTranscriptSidebarWidth,
                 sourcePresentation: sourcePresentation,
-                transcriptRevision: sourcePresentation.transcriptRevision,
                 timecodeDisplayStyle: timecodeDisplayStyle,
                 timecodeFrameRate: timecodeFrameRate,
                 timecodeMediaDuration: timecodeMediaDuration,
-                transcriptStatusText: sourcePresentation.transcriptStatusText,
                 canGenerateTranscript: model.canGenerateTranscript,
                 isGeneratingTranscript: sourcePresentation.isGeneratingTranscript,
                 hasAudioTrack: sourcePresentation.hasAudioTrack,
@@ -3190,7 +3184,7 @@ struct ClipToolView: View {
             scheduleThumbnailStripGeneration(immediate: true)
             registerBenchmarkDriverIfNeeded()
         }
-        .onReceive(sourcePresentation.$transcriptSegments) { segments in
+        .onReceive(sourcePresentation.transcript.$segments) { segments in
             refreshClipTranscriptLookup(segments)
         }
         .onChange(of: model.transcriptDisplayMode) { mode in

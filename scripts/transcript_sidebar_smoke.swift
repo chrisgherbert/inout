@@ -21,6 +21,7 @@ private struct RetainedTranscriptStage: View, Equatable {
             timecodeMediaDuration: 100,
             playbackPresentation: playback,
             sourcePresentation: source,
+            transcript: source.transcript,
             canGenerateTranscript: true,
             hasAudioTrack: true,
             isPlaying: false,
@@ -67,11 +68,37 @@ private struct TranscriptSidebarSmoke {
         for mode in TranscriptDisplayMode.allCases {
             try verify(mode)
         }
+        verifyStreamingPlayback()
         verifyCleanupProviderDefault()
         verifyCompactSearchField()
         verifyCompactAppliedHeader()
         try verifyAcceptAllAndUndo()
         print("Transcript sidebar smoke passed (source → retained stage → sidebar → native cells; apply, restore, repeated correction, clear).")
+    }
+
+    @MainActor
+    private static func verifyStreamingPlayback() {
+        let playback = ClipTranscriptPlaybackPresentation()
+        var segments = [
+            TranscriptSegment(start: 0, end: 1, text: "First."),
+            TranscriptSegment(start: 2, end: 3, text: "Second")
+        ]
+        func formatted() -> [TranscriptDisplayRow] {
+            playback.rows(from: segments, mode: .compact, timecodeStyle: TimecodeDisplayStyle.precise.format,
+                          frameRate: nil, mediaDuration: nil)
+        }
+        playback.configure(displayRows: formatted(), at: 2.5)
+        precondition(playback.activeRowID == segments[1].id)
+        var changes = 0
+        playback.activeRowDidChange = { _ in changes += 1 }
+        segments.append(TranscriptSegment(start: 3, end: 3.1, text: "."))
+        segments.append(TranscriptSegment(start: 4, end: 5, text: "Third."))
+        let appended = formatted()
+        precondition(appended == makeTranscriptDisplayRows(from: segments))
+        playback.configure(displayRows: appended, at: 2.5)
+        precondition(changes == 0, "Appending preview text moved the playback highlight")
+        segments[0] = TranscriptSegment(id: segments[0].id, start: 0, end: 1, text: "Corrected.")
+        precondition(formatted() == makeTranscriptDisplayRows(from: segments))
     }
 
     @MainActor
@@ -352,6 +379,19 @@ private struct TranscriptSidebarSmoke {
         waitForText("shots at Cash Patel.")
         let retainedTable = findTable(host)!
         let coordinator = retainedTable.delegate as! TranscriptTableView.Coordinator
+        if mode == .compact {
+            model.isGeneratingTranscript = true
+            model.transcriptSegments = original + [TranscriptSegment(start: 620, end: 621, text: "New row.")]
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            host.layoutSubtreeIfNeeded()
+            precondition(retainedTable.numberOfRows == original.count + 1)
+            precondition(coordinator.rows.last?.text == "New row.")
+            model.transcriptSegments = original
+            model.isGeneratingTranscript = false
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            host.layoutSubtreeIfNeeded()
+            precondition(retainedTable.numberOfRows == original.count)
+        }
         let unchangedRowsVersion = coordinator.rowsVersion
         model.transcriptSegments = original
         model.transcriptStatusText = "Finalizing transcript"

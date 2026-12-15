@@ -89,15 +89,13 @@ func preferredTranscriptTextWidth(
         .font: NSFont.systemFont(ofSize: fontSize)
     ]
 
-    var widths: [CGFloat] = []
-    widths.reserveCapacity(rows.count)
+    var widest: CGFloat = 320
     for row in rows {
         let width = ceil((row.text as NSString).size(withAttributes: baseAttributes).width) + transcriptTextMeasurementPadding
-        widths.append(width)
+        widest = max(widest, width)
     }
 
-    guard !widths.isEmpty else { return 320 }
-    return min(max(320, widths.max() ?? 320), 6_000)
+    return min(widest, 6_000)
 }
 
 func exactTranscriptTableDocumentWidth(
@@ -146,9 +144,27 @@ func makeTranscriptDisplayRowsWithLookup(
     frameRate: Double? = nil,
     mediaDuration: Double? = nil
 ) -> TranscriptDisplayRows {
+    if mode == .paragraphs {
+        return makeParagraphTranscriptDisplayRows(
+            from: segments, timecodeStyle: timecodeStyle, frameRate: frameRate, mediaDuration: mediaDuration
+        )
+    }
     var rows: [TranscriptDisplayRow] = []
-    rows.reserveCapacity(segments.count)
+    appendCompactTranscriptRows(
+        from: segments[...], to: &rows, timecodeStyle: timecodeStyle,
+        frameRate: frameRate, mediaDuration: mediaDuration
+    )
+    return TranscriptDisplayRows(rows: rows)
+}
 
+func appendCompactTranscriptRows(
+    from segments: ArraySlice<TranscriptSegment>,
+    to rows: inout [TranscriptDisplayRow],
+    timecodeStyle: TimecodeFormatConfiguration,
+    frameRate: Double?,
+    mediaDuration: Double?
+) {
+    rows.reserveCapacity(rows.count + segments.count)
     for segment in segments {
         let text = normalizedTranscriptDisplayText(segment.text)
         guard !text.isEmpty else { continue }
@@ -181,15 +197,6 @@ func makeTranscriptDisplayRowsWithLookup(
             rows.append(row)
         }
     }
-
-    let compactRows = TranscriptDisplayRows(rows: rows)
-    guard mode == .paragraphs else { return compactRows }
-    return makeParagraphTranscriptDisplayRows(
-        from: segments,
-        timecodeStyle: timecodeStyle,
-        frameRate: frameRate,
-        mediaDuration: mediaDuration
-    )
 }
 
 private func makeParagraphTranscriptDisplayRows(
@@ -1463,8 +1470,25 @@ struct TranscriptTableView: NSViewRepresentable {
             return
         }
 
+        // Streaming compact transcripts usually only extend the table. A merged
+        // last line, a correction or a layout change still requires a reload.
+        let previousCount = context.coordinator.rows.count
+        let appended = rowsChanged && displayMode == .compact && !displayModeChanged &&
+            !fontChanged && !timecodeVisibilityChanged && searchQuery.isEmpty &&
+            context.coordinator.searchQuery.isEmpty && previousCount > 0 &&
+            rows.count > previousCount && rows.starts(with: context.coordinator.rows)
         context.coordinator.rows = rows
-        if rowsChanged {
+        if appended {
+            let coordinator = context.coordinator
+            for index in previousCount..<rows.count {
+                coordinator.rowIndexByID[rows[index].id] = index
+            }
+            if coordinator.lastMeasuredRowsVersion == coordinator.rowsVersion {
+                let newWidth = preferredTranscriptTextWidth(for: Array(rows.dropFirst(previousCount)), fontSize: fontSize)
+                coordinator.cachedTranscriptTextWidth = max(coordinator.cachedTranscriptTextWidth, newWidth)
+                coordinator.lastMeasuredRowsVersion = rowsVersion
+            }
+        } else if rowsChanged {
             context.coordinator.attributedTextCache.removeAll(keepingCapacity: true)
             context.coordinator.lastAttributedCacheRowsVersion = -1
             context.coordinator.lastMeasuredRowsVersion = -1
@@ -1488,7 +1512,14 @@ struct TranscriptTableView: NSViewRepresentable {
         context.coordinator.onDoubleActivateRow = onDoubleActivateRow
         tableView.allowsMultipleSelection = allowsMultipleSelection
         tableView.selectionHighlightStyle = desiredSelectionHighlightStyle
-        if shouldReload {
+        if appended {
+            PlayheadDiagnostics.shared.noteModelWrite("transcript_table_append")
+            tableView.noteNumberOfRowsChanged()
+            context.coordinator.updateColumnWidths(in: nsView)
+            if playbackIndicatorChanged || currentSearchResultChanged || activeRowChanged {
+                context.coordinator.refreshVisibleRowStates()
+            }
+        } else if shouldReload {
             PlayheadDiagnostics.shared.noteModelWrite("transcript_table_reload")
             if rowsChanged || fontChanged || displayModeChanged {
                 context.coordinator.invalidateSegmentRowHeights()

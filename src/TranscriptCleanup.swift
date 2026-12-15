@@ -121,7 +121,7 @@ enum TranscriptCleanup {
         lhs.elementsEqual(rhs) { $0.id == $1.id && $0.text == $1.text }
     }
 
-    static func matches(_ lhs: [TranscriptSegment], _ rhs: [TranscriptSegment]) -> Bool {
+    static func matches(_ lhs: [TranscriptSegment], _ rhs: some Collection<TranscriptSegment>) -> Bool {
         lhs.elementsEqual(rhs) { a, b in
             a.id == b.id && a.text == b.text && a.start == b.start && a.end == b.end &&
             a.timedWords.elementsEqual(b.timedWords) { $0.word == $1.word && $0.start == $1.start && $0.end == $1.end }

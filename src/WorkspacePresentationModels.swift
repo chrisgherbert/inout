@@ -35,17 +35,27 @@ final class AnalysisCheckPreferencesModel: ObservableObject {
 }
 
 @MainActor
+final class TranscriptPresentationModel: ObservableObject {
+    @Published var segments: [TranscriptSegment] = []
+    @Published var statusText = "No transcript generated yet."
+}
+
+@MainActor
 final class SourcePresentationModel: ObservableObject {
     let transcriptCleanup = TranscriptCleanupSession()
     @Published var sourceURL: URL?
     @Published var sourceSessionID = UUID()
     @Published var analysis: FileAnalysis?
     @Published var sourceInfo: SourceMediaInfo?
-    private(set) var transcriptRevision = 0
-    @Published var transcriptSegments: [TranscriptSegment] = [] {
-        didSet { transcriptRevision &+= 1 }
+    let transcript = TranscriptPresentationModel()
+    var transcriptSegments: [TranscriptSegment] {
+        get { transcript.segments }
+        set {
+            // Preview batches only affect the sidebar and playback lookup.
+            if !isGeneratingTranscript { objectWillChange.send() }
+            transcript.segments = newValue
+        }
     }
-    @Published var transcriptStatusText = "No transcript generated yet."
     @Published var hasCachedTranscript = false
     @Published var isGeneratingTranscript = false
 

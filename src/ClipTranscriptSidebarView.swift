@@ -16,11 +16,51 @@ final class ClipTranscriptPlaybackPresentation {
 
     var activeRowDidChange: ((UUID?) -> Void)?
 
-    func configure(
-        displayRows: [TranscriptDisplayRow]
-    ) {
+    private struct RowFormat: Equatable {
+        let mode: TranscriptDisplayMode
+        let style: TimecodeFormatConfiguration
+        let frameRate: Double?
+        let duration: Double?
+    }
+
+    private var cachedFormat: RowFormat?
+    private var cachedSegments: [TranscriptSegment] = []
+    private var cachedRows: [TranscriptDisplayRow] = []
+
+    // The sidebar and the playback lookup consume the same published segments.
+    // Share formatting, including the row IDs generated for split paragraphs.
+    func rows(
+        from segments: [TranscriptSegment],
+        mode: TranscriptDisplayMode,
+        timecodeStyle: TimecodeFormatConfiguration,
+        frameRate: Double?,
+        mediaDuration: Double?
+    ) -> [TranscriptDisplayRow] {
+        let format = RowFormat(mode: mode, style: timecodeStyle, frameRate: frameRate, duration: mediaDuration)
+        if cachedFormat == format, segments.count >= cachedSegments.count,
+           TranscriptCleanup.matches(cachedSegments, segments.prefix(cachedSegments.count)) {
+            if segments.count == cachedSegments.count { return cachedRows }
+            if mode == .compact {
+                appendCompactTranscriptRows(
+                    from: segments.dropFirst(cachedSegments.count), to: &cachedRows,
+                    timecodeStyle: timecodeStyle, frameRate: frameRate, mediaDuration: mediaDuration
+                )
+                cachedSegments = segments
+                return cachedRows
+            }
+        }
+        cachedRows = makeTranscriptDisplayRows(
+            from: segments, mode: mode, timecodeStyle: timecodeStyle,
+            frameRate: frameRate, mediaDuration: mediaDuration
+        )
+        cachedSegments = segments
+        cachedFormat = format
+        return cachedRows
+    }
+
+    func configure(displayRows: [TranscriptDisplayRow], at time: Double = 0) {
         self.displayRows = displayRows
-        update(time: 0, force: true)
+        update(time: time, force: true)
     }
 
     func update(time: Double, force: Bool = false) {
@@ -47,6 +87,7 @@ struct ClipTranscriptSidebarView: View, Equatable {
     let timecodeMediaDuration: Double?
     let playbackPresentation: ClipTranscriptPlaybackPresentation
     @ObservedObject var sourcePresentation: SourcePresentationModel
+    @ObservedObject var transcript: TranscriptPresentationModel
     let canGenerateTranscript: Bool
     let hasAudioTrack: Bool
     let isPlaying: Bool
@@ -123,12 +164,12 @@ struct ClipTranscriptSidebarView: View, Equatable {
         lhs.showsSmartMarkerSuggestions == rhs.showsSmartMarkerSuggestions
     }
 
-    private var transcriptSegments: [TranscriptSegment] { sourcePresentation.transcriptSegments }
-    private var transcriptStatusText: String { sourcePresentation.transcriptStatusText }
+    private var transcriptSegments: [TranscriptSegment] { transcript.segments }
+    private var transcriptStatusText: String { transcript.statusText }
     private var isGeneratingTranscript: Bool { sourcePresentation.isGeneratingTranscript }
 
     private func makeTranscriptRows(from segments: [TranscriptSegment]) -> [TranscriptDisplayRow] {
-        makeTranscriptDisplayRows(
+        playbackPresentation.rows(
             from: segments,
             mode: activeTranscriptDisplayMode,
             timecodeStyle: timecodeDisplayStyle,
@@ -476,7 +517,7 @@ struct ClipTranscriptSidebarView: View, Equatable {
                 Spacer(minLength: 0)
             }
         }
-        .onReceive(sourcePresentation.$transcriptSegments) { segments in
+        .onReceive(transcript.$segments) { segments in
             // Consume the emitted value: @Published sends before its property is stored.
             // This subscription also works when an equatable ancestor keeps its inputs.
             // Unlike the old ID-based onChange, @Published also emits unchanged arrays
