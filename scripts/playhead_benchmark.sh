@@ -36,6 +36,8 @@ Options:
   --output PATH        Write benchmark JSON to PATH.
   --baseline PATH      Compare the run against an existing benchmark JSON.
   --scenarios CSV      Override scenarios (comma-separated).
+                       Use timeline_zoom,timeline_pan for viewport performance.
+                       Use thumbnail_traversal to sample memory across a long file.
   --transcript-stress N
                        Simulate transcript preview updates at N segments/sec during the run.
   --completed-transcript N
@@ -368,6 +370,27 @@ for scenario in data.get("scenarios", []):
     seek_completion = scenario.get("interactiveSeekCompletionLatency") or {}
     visual = scenario.get("visualInterval") or {}
     pulse = scenario.get("mainThreadPulse") or {}
+    if scenario.get("thumbnailSamples"):
+        samples = scenario["thumbnailSamples"]
+        footprints = [v["footprintBytes"] / 1048576 for v in samples if "footprintBytes" in v]
+        print(
+            f"- thumbnail_traversal: {len(samples)} stops, "
+            f"{sum(v['loading'] for v in samples)} still loading, "
+            f"peak thumbnail layers {max(v['layers'] for v in samples)}, "
+            f"peak strip cache {max(v['stripCacheBytes'] for v in samples) / 1048576:.2f} MiB, "
+            f"peak sampled app footprint {fmt(max(footprints, default=None))} MiB"
+        )
+        continue
+    if scenario["name"] in ("timeline_zoom", "timeline_pan"):
+        update = scenario.get("updateNSViewDuration") or {}
+        print(
+            f"- {scenario['name']}: timeline update p95 {fmt(update.get('p95Ms'))} ms, "
+            f"main-thread pulse p95 {fmt(pulse.get('p95Ms'))} ms, "
+            f"stalls>25ms {scenario.get('mainThreadStallsOver25Ms', 0)}, "
+            f"timeline updates {scenario['fullTimelineUpdates']['count']}, "
+            f"waveform renders {scenario['waveformImageRebuilds']['count']}"
+        )
+        continue
     print(
         f"- {scenario['name']}: latency p95 {fmt(latency.get('p95Ms'))} ms, "
         f"scrub delta p95 {fmt(scrub_delta.get('p95Ms'))} s, "

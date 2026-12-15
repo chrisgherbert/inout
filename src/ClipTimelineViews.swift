@@ -1815,6 +1815,24 @@ struct ClipToolView: View {
                 setZoomIndex: { index in
                     setTimelineZoomIndex(index)
                 },
+                panByPoints: { points in
+                    panViewport(byPoints: points, smoothly: true, responseFactor: 0.48)
+                },
+                moveViewport: { fraction in
+                    stopManualViewportPan()
+                    runtime.isViewportManuallyControlled = true
+                    viewportStartSeconds = fraction * max(0, totalDurationSeconds - zoomedWindowDuration)
+                },
+                thumbnailsLoading: { isThumbnailStripLoading },
+                thumbnailSample: { fraction in
+                    ThumbnailTraversalSample(
+                        position: fraction,
+                        loading: isThumbnailStripLoading,
+                        layers: runtime.waveformHostView?.thumbnailTileLayersByKey.count ?? 0,
+                        stripCacheBytes: model.timelineThumbnailCache.strips.byteCount + model.timelineThumbnailCache.prefetched.byteCount,
+                        footprintBytes: ThumbnailTraversalSample.currentFootprint()
+                    )
+                },
                 beginScrubAtRatio: { ratio in
                     let width = max(1, runtime.waveformHostView?.bounds.width ?? runtime.timelineInteractiveWidth)
                     let x = min(max(0, CGFloat(ratio) * width), width)

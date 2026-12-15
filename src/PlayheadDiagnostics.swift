@@ -108,6 +108,9 @@ enum PlayheadBenchmarkScenario: String, Codable, CaseIterable {
     case fastScrub = "fast_scrub"
     case backAndForth = "back_and_forth"
     case edgeAutoPan = "edge_auto_pan"
+    case thumbnailTraversal = "thumbnail_traversal"
+    case timelineZoom = "timeline_zoom"
+    case timelinePan = "timeline_pan"
     case transcriptPlayback = "transcript_playback"
 
     static let defaultScenarios: [PlayheadBenchmarkScenario] = [.slowDrag, .fastScrub, .backAndForth, .edgeAutoPan, .transcriptPlayback]
@@ -123,6 +126,25 @@ struct PlayheadTimingSummary: Codable {
 struct PlayheadCounterSummary: Codable {
     let count: Int
     let perSecond: Double
+}
+
+struct ThumbnailTraversalSample: Codable {
+    let position: Double
+    let loading: Bool
+    let layers: Int
+    let stripCacheBytes: Int
+    let footprintBytes: UInt64?
+
+    static func currentFootprint() -> UInt64? {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout.size(ofValue: info) / MemoryLayout<integer_t>.stride)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return result == KERN_SUCCESS ? info.phys_footprint : nil
+    }
 }
 
 struct PlayheadBenchmarkScenarioSummary: Codable {
@@ -160,6 +182,7 @@ struct PlayheadBenchmarkScenarioSummary: Codable {
     let transcriptRowLayouts: PlayheadCounterSummary
     let transcriptRowViewsCreated: PlayheadCounterSummary
     let transcriptCellsCreated: PlayheadCounterSummary
+    let thumbnailSamples: [ThumbnailTraversalSample]?
     let modelWrites: [String: Int]
 }
 
@@ -220,6 +243,7 @@ final class PlayheadDiagnostics {
         var transcriptRowLayouts = 0
         var transcriptRowViewsCreated = 0
         var transcriptCellsCreated = 0
+        var thumbnailSamples: [ThumbnailTraversalSample] = []
         var modelWrites: [String: Int] = [:]
 
         init(name: String, startTime: CFTimeInterval) {
@@ -367,6 +391,10 @@ final class PlayheadDiagnostics {
         scenario.markerLayoutUpdates += 1
         scenario.markerLayoutDurations.append(duration)
         currentScenario = scenario
+    }
+
+    func noteThumbnailSample(_ sample: ThumbnailTraversalSample) {
+        currentScenario?.thumbnailSamples.append(sample)
     }
 
     func noteWaveformImageRebuild(duration: CFTimeInterval) {
@@ -520,6 +548,7 @@ final class PlayheadDiagnostics {
             transcriptRowLayouts: counterSummary(count: scenario.transcriptRowLayouts, duration: duration),
             transcriptRowViewsCreated: counterSummary(count: scenario.transcriptRowViewsCreated, duration: duration),
             transcriptCellsCreated: counterSummary(count: scenario.transcriptCellsCreated, duration: duration),
+            thumbnailSamples: scenario.thumbnailSamples.isEmpty ? nil : scenario.thumbnailSamples,
             modelWrites: scenario.modelWrites.sorted { $0.key < $1.key }.reduce(into: [:]) { $0[$1.key] = $1.value }
         )
     }
@@ -559,6 +588,10 @@ final class PlayheadBenchmarkCoordinator {
         let isReady: () -> Bool
         let maxZoomIndex: () -> Int
         let setZoomIndex: (Int) -> Void
+        let panByPoints: (CGFloat) -> Void
+        let moveViewport: (Double) -> Void
+        let thumbnailsLoading: () -> Bool
+        let thumbnailSample: (Double) -> ThumbnailTraversalSample
         let beginScrubAtRatio: (Double) -> Void
         let updateScrubToRatio: (Double) -> Void
         let endScrubAtRatio: (Double) -> Void
@@ -625,6 +658,42 @@ final class PlayheadBenchmarkCoordinator {
     private func runScenario(_ scenario: PlayheadBenchmarkScenario, driver: Driver) async {
         let maxZoomIndex = driver.maxZoomIndex()
         switch scenario {
+        case .thumbnailTraversal:
+            driver.setZoomIndex(maxZoomIndex)
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            PlayheadDiagnostics.shared.beginScenario(scenario)
+            // Visit distant windows at one scale, then revisit them in reverse.
+            let positions = (0...24).map { Double($0) / 24 }
+            for position in positions + positions.reversed().dropFirst() {
+                driver.moveViewport(position)
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                for _ in 0..<25 {
+                    guard driver.thumbnailsLoading() else { break }
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                }
+                PlayheadDiagnostics.shared.noteThumbnailSample(driver.thumbnailSample(position))
+            }
+            PlayheadDiagnostics.shared.endScenario()
+        case .timelineZoom:
+            driver.setZoomIndex(0)
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            PlayheadDiagnostics.shared.beginScenario(scenario)
+            let levels = Array(0...maxZoomIndex)
+            for index in levels.dropFirst() + levels.reversed().dropFirst() {
+                driver.setZoomIndex(index)
+                try? await Task.sleep(nanoseconds: 80_000_000)
+            }
+            PlayheadDiagnostics.shared.endScenario()
+        case .timelinePan:
+            driver.setZoomIndex(maxZoomIndex)
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            PlayheadDiagnostics.shared.beginScenario(scenario)
+            for step in 0..<120 {
+                driver.panByPoints(step < 60 ? -18 : 18)
+                try? await Task.sleep(nanoseconds: 16_000_000)
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            PlayheadDiagnostics.shared.endScenario()
         case .slowDrag:
             driver.setZoomIndex(min(maxZoomIndex, 6))
             try? await Task.sleep(nanoseconds: 150_000_000)
