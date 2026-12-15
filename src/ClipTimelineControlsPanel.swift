@@ -4,14 +4,9 @@ import AVFoundation
 
 struct ClipTimelineControlsPanel<Content: View>: View {
     let reduceTransparency: Bool
-    let allowedTimelineZoomLevels: [Double]
-    let timelineZoomIndex: Int
-    let setTimelineZoomIndex: (Int) -> Void
-    let timelineZoom: Double
+    let viewport: TimelineZoomState
     let totalDurationSeconds: Double
-    let visibleStartSeconds: Double
-    let visibleEndSeconds: Double
-    let playheadSeconds: Double
+    let playhead: ClipPlayhead
     let clipStartSeconds: Double
     let clipEndSeconds: Double
     let captureMarkers: [CaptureTimelineMarker]
@@ -20,14 +15,9 @@ struct ClipTimelineControlsPanel<Content: View>: View {
 
     init(
         reduceTransparency: Bool,
-        allowedTimelineZoomLevels: [Double],
-        timelineZoomIndex: Int,
-        setTimelineZoomIndex: @escaping (Int) -> Void,
-        timelineZoom: Double,
+        viewport: TimelineZoomState,
         totalDurationSeconds: Double,
-        visibleStartSeconds: Double,
-        visibleEndSeconds: Double,
-        playheadSeconds: Double,
+        playhead: ClipPlayhead,
         clipStartSeconds: Double,
         clipEndSeconds: Double,
         captureMarkers: [CaptureTimelineMarker],
@@ -35,14 +25,9 @@ struct ClipTimelineControlsPanel<Content: View>: View {
         @ViewBuilder content: () -> Content
     ) {
         self.reduceTransparency = reduceTransparency
-        self.allowedTimelineZoomLevels = allowedTimelineZoomLevels
-        self.timelineZoomIndex = timelineZoomIndex
-        self.setTimelineZoomIndex = setTimelineZoomIndex
-        self.timelineZoom = timelineZoom
+        self.viewport = viewport
         self.totalDurationSeconds = totalDurationSeconds
-        self.visibleStartSeconds = visibleStartSeconds
-        self.visibleEndSeconds = visibleEndSeconds
-        self.playheadSeconds = playheadSeconds
+        self.playhead = playhead
         self.clipStartSeconds = clipStartSeconds
         self.clipEndSeconds = clipEndSeconds
         self.captureMarkers = captureMarkers
@@ -55,11 +40,10 @@ struct ClipTimelineControlsPanel<Content: View>: View {
             VStack(alignment: .leading, spacing: 10) {
                 TimelineMiniMapView(
                     totalDurationSeconds: totalDurationSeconds,
-                    playheadSeconds: playheadSeconds,
+                    playhead: playhead,
                     clipStartSeconds: clipStartSeconds,
                     clipEndSeconds: clipEndSeconds,
-                    visibleStartSeconds: visibleStartSeconds,
-                    visibleEndSeconds: visibleEndSeconds,
+                    viewport: viewport,
                     captureMarkers: captureMarkers,
                     onViewportStartChange: onViewportStartChange
                 )
@@ -88,11 +72,12 @@ struct ClipTimelineControlsPanel<Content: View>: View {
 
 private struct TimelineMiniMapView: View {
     let totalDurationSeconds: Double
-    let playheadSeconds: Double
+    let playhead: ClipPlayhead
     let clipStartSeconds: Double
     let clipEndSeconds: Double
-    let visibleStartSeconds: Double
-    let visibleEndSeconds: Double
+    let viewport: TimelineZoomState
+    private var visibleStartSeconds: Double { viewport.visibleRange(for: totalDurationSeconds).lowerBound }
+    private var visibleEndSeconds: Double { viewport.visibleRange(for: totalDurationSeconds).upperBound }
     let captureMarkers: [CaptureTimelineMarker]
     let onViewportStartChange: (Double) -> Void
     @State private var isDraggingThumb = false
@@ -149,7 +134,6 @@ private struct TimelineMiniMapView: View {
             let startX = x(for: min(clipStartSeconds, clipEndSeconds), width: width)
             let endX = x(for: max(clipStartSeconds, clipEndSeconds), width: width)
             let clipWidth = max(1.5, endX - startX)
-            let playheadX = x(for: playheadSeconds, width: width)
             let viewStartX = x(for: visibleStartSeconds, width: width)
             let viewEndX = x(for: visibleEndSeconds, width: width)
             let viewWidth = max(1.5, viewEndX - viewStartX)
@@ -158,7 +142,6 @@ private struct TimelineMiniMapView: View {
             let ticks = (0...divisions).map { Double($0) * step }
             let canPan = totalDurationSeconds > (visibleEndSeconds - visibleStartSeconds + 0.0001)
             let markerColor = Color(nsColor: .systemOrange)
-            let playheadColor = Color(nsColor: .systemRed)
             let clipColor = Color(nsColor: .controlAccentColor)
             let tickLabelWidth: CGFloat = 58
 
@@ -218,10 +201,9 @@ private struct TimelineMiniMapView: View {
                         .offset(x: x(for: marker.seconds, width: width) - 2.5, y: trackTop + (trackHeight / 2) - 2.5)
                 }
 
-                RoundedRectangle(cornerRadius: 1.2, style: .continuous)
-                    .fill(playheadColor)
+                MiniMapPlayhead(playhead: playhead, duration: totalDurationSeconds, width: width)
                     .frame(width: 2.2, height: max(10, trackHeight - 1))
-                    .offset(x: playheadX - 1.1, y: trackTop + 0.5)
+                    .offset(y: trackTop + 0.5)
             }
             .contentShape(Rectangle())
             .gesture(
@@ -252,5 +234,18 @@ private struct TimelineMiniMapView: View {
                     }
             )
         }
+    }
+}
+
+private struct MiniMapPlayhead: View {
+    let playhead: ClipPlayhead
+    let duration: Double
+    let width: CGFloat
+
+    var body: some View {
+        let ratio = min(max(0, playhead.seconds / max(0.001, duration)), 1)
+        RoundedRectangle(cornerRadius: 1.2, style: .continuous)
+            .fill(Color(nsColor: .systemRed))
+            .offset(x: CGFloat(ratio) * width - 1.1)
     }
 }

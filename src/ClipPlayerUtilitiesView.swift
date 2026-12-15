@@ -7,11 +7,11 @@ struct ClipPlayerUtilityRow: View {
     let hasVideoTrack: Bool
     let hasAudioTrack: Bool
     let showsAudioMeters: Bool
-    let playheadSeconds: Double
+    let playhead: ClipPlayhead
     let totalDurationSeconds: Double
     let playheadCopyFlash: Bool
     let timelineZoomLevels: [Double]
-    let timelineZoomIndex: Int
+    let zoom: TimelineZoomState
     let canSuggestMarkers: Bool
     let isSuggestingMarkers: Bool
     let isTranscribingForMarkers: Bool
@@ -23,12 +23,9 @@ struct ClipPlayerUtilityRow: View {
     let onSuggestMarkers: () -> Void
     let onZoomOut: () -> Void
     let onZoomIn: () -> Void
-    let timelineZoomIndexBinding: Binding<Double>
+    let setZoomIndex: (Int) -> Void
 
     @State private var isPlayerTimecodeHovered = false
-    @State private var isZoomOutHovered = false
-    @State private var isZoomInHovered = false
-
     var body: some View {
         let _ = PlayheadDiagnostics.shared.noteUtilityRowBodyEvaluation()
         ViewThatFits(in: .horizontal) {
@@ -192,12 +189,7 @@ struct ClipPlayerUtilityRow: View {
 
     private var timecodeText: some View {
         HStack(spacing: 6) {
-            Text(formatDisplayTimecode(
-                playheadSeconds,
-                style: timecodeDisplayStyle,
-                frameRate: timecodeFrameRate,
-                mediaDuration: totalDurationSeconds
-            ))
+            PlayheadTimecode(playhead: playhead, duration: totalDurationSeconds)
                 .font(.caption.monospacedDigit())
                 .fontWeight(.semibold)
                 .foregroundStyle(playheadCopyFlash ? Color.accentColor : Color.primary)
@@ -216,70 +208,13 @@ struct ClipPlayerUtilityRow: View {
     }
 
     private var zoomControls: some View {
-        HStack(spacing: 6) {
-            Button(action: onZoomOut) {
-                Image(systemName: "minus.magnifyingglass")
-                    .font(.system(size: 14, weight: .semibold))
-                    .frame(width: 18, height: 18)
-                    .background(
-                        Circle()
-                            .fill(Color.primary.opacity(isZoomOutHovered ? 0.10 : 0.0))
-                    )
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .help("Zoom Out")
-            .onHover { hovering in
-                isZoomOutHovered = hovering
-            }
-
-            Slider(
-                value: timelineZoomIndexBinding,
-                in: 0...Double(max(0, timelineZoomLevels.count - 1)),
-                step: 1
-            )
-            .controlSize(.regular)
-            .frame(width: 104)
-
-            Button(action: onZoomIn) {
-                Image(systemName: "plus.magnifyingglass")
-                    .font(.system(size: 14, weight: .semibold))
-                    .frame(width: 18, height: 18)
-                    .background(
-                        Circle()
-                            .fill(Color.primary.opacity(isZoomInHovered ? 0.10 : 0.0))
-                    )
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .help("Zoom In")
-            .onHover { hovering in
-                isZoomInHovered = hovering
-            }
-
-            Picker("Timeline Zoom", selection: timelineZoomIndexBinding) {
-                ForEach(Array(timelineZoomLevels.indices), id: \.self) { index in
-                    Text(zoomLabel(at: index))
-                        .tag(Double(index))
-                }
-            }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .controlSize(.small)
-            .fixedSize()
-            .help("Timeline Zoom")
-        }
-    }
-
-    private func zoomLabel(at index: Int) -> String {
-        guard index > 0, timelineZoomLevels.indices.contains(index) else {
-            return "Fit"
-        }
-        let zoom = timelineZoomLevels[index]
-        if abs(zoom.rounded() - zoom) < 0.001 {
-            return "\(Int(zoom.rounded()))×"
-        }
-        return String(format: "%.1f×", zoom)
+        TimelineZoomControls(
+            zoom: zoom,
+            timelineZoomLevels: timelineZoomLevels,
+            onZoomOut: onZoomOut,
+            onZoomIn: onZoomIn,
+            setZoomIndex: setZoomIndex
+        )
     }
 
     private var wideLayout: some View {
@@ -331,13 +266,147 @@ extension ClipPlayerUtilityRow: Equatable {
         lhs.hasVideoTrack == rhs.hasVideoTrack &&
         lhs.hasAudioTrack == rhs.hasAudioTrack &&
         lhs.showsAudioMeters == rhs.showsAudioMeters &&
-        lhs.playheadSeconds == rhs.playheadSeconds &&
+        lhs.playhead === rhs.playhead &&
+        lhs.zoom === rhs.zoom &&
         lhs.totalDurationSeconds == rhs.totalDurationSeconds &&
             lhs.playheadCopyFlash == rhs.playheadCopyFlash &&
             lhs.timelineZoomLevels == rhs.timelineZoomLevels &&
-            lhs.timelineZoomIndex == rhs.timelineZoomIndex &&
             lhs.canSuggestMarkers == rhs.canSuggestMarkers &&
             lhs.isSuggestingMarkers == rhs.isSuggestingMarkers &&
             lhs.isTranscribingForMarkers == rhs.isTranscribingForMarkers
+    }
+}
+
+private struct PlayheadTimecode: View {
+    @Environment(\.timecodeDisplayStyle) private var style
+    @Environment(\.timecodeFrameRate) private var frameRate
+    let playhead: ClipPlayhead
+    let duration: Double
+
+    var body: some View {
+        Text(formatDisplayTimecode(
+            playhead.displayedSeconds,
+            style: style,
+            frameRate: frameRate,
+            mediaDuration: duration
+        ))
+    }
+}
+
+// Observe the level only here so slider changes don't
+// rebuild the navigation and timecode controls in every adaptive layout.
+private struct TimelineZoomControls: View {
+    let zoom: TimelineZoomState
+    let timelineZoomLevels: [Double]
+    let onZoomOut: () -> Void
+    let onZoomIn: () -> Void
+    let setZoomIndex: (Int) -> Void
+
+    @State private var isZoomOutHovered = false
+    @State private var isZoomInHovered = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button(action: onZoomOut) {
+                Image(systemName: "minus.magnifyingglass")
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 18, height: 18)
+                    .background(
+                        Circle()
+                            .fill(Color.primary.opacity(isZoomOutHovered ? 0.10 : 0.0))
+                    )
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("Zoom Out")
+            .onHover { hovering in
+                isZoomOutHovered = hovering
+            }
+
+            Slider(
+                value: Binding(
+                    get: { Double(timelineZoomLevels.firstIndex(of: zoom.level) ?? 0) },
+                    set: { setZoomIndex(Int($0.rounded())) }
+                ),
+                in: 0...Double(max(0, timelineZoomLevels.count - 1)),
+                step: 1
+            )
+            .controlSize(.regular)
+            .frame(width: 104, height: 22)
+
+            Button(action: onZoomIn) {
+                Image(systemName: "plus.magnifyingglass")
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 18, height: 18)
+                    .background(
+                        Circle()
+                            .fill(Color.primary.opacity(isZoomInHovered ? 0.10 : 0.0))
+                    )
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("Zoom In")
+            .onHover { hovering in
+                isZoomInHovered = hovering
+            }
+
+            TimelineZoomMenu(zoom: zoom, timelineZoomLevels: timelineZoomLevels, setZoomIndex: setZoomIndex)
+                .frame(width: 72, height: 22)
+                .help("Timeline Zoom")
+        }
+    }
+}
+
+// Keep the menu and its intrinsic width stable while stepping through levels.
+// Only a duration change can replace the available choices.
+private struct TimelineZoomMenu: NSViewRepresentable {
+    let zoom: TimelineZoomState
+    let timelineZoomLevels: [Double]
+    let setZoomIndex: (Int) -> Void
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var levels: [Double] = []
+        var select: ((Int) -> Void)?
+
+        @objc func changed(_ sender: NSPopUpButton) {
+            let index = sender.indexOfSelectedItem
+            guard levels.indices.contains(index) else { return }
+            select?(index)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSPopUpButton {
+        let button = NSPopUpButton(frame: .zero, pullsDown: false)
+        button.controlSize = .small
+        button.font = .systemFont(ofSize: NSFont.systemFontSize(for: .small))
+        button.setAccessibilityLabel("Timeline Zoom")
+        button.target = context.coordinator
+        button.action = #selector(Coordinator.changed(_:))
+        return button
+    }
+
+    func updateNSView(_ button: NSPopUpButton, context: Context) {
+        context.coordinator.select = setZoomIndex
+        if context.coordinator.levels != timelineZoomLevels {
+            context.coordinator.levels = timelineZoomLevels
+            button.removeAllItems()
+            button.addItems(withTitles: timelineZoomLevels.indices.map { zoomLabel(at: $0) })
+        }
+        let index = timelineZoomLevels.firstIndex(of: zoom.level) ?? 0
+        if button.indexOfSelectedItem != index { button.selectItem(at: index) }
+    }
+
+    private func zoomLabel(at index: Int) -> String {
+        guard index > 0, timelineZoomLevels.indices.contains(index) else {
+            return "Fit"
+        }
+        let zoom = timelineZoomLevels[index]
+        if abs(zoom.rounded() - zoom) < 0.001 {
+            return "\(Int(zoom.rounded()))×"
+        }
+        return String(format: "%.1f×", zoom)
     }
 }

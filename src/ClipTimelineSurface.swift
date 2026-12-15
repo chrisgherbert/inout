@@ -1758,7 +1758,13 @@ struct WaveformRasterLayerView: NSViewRepresentable, Equatable {
                     let oldRect = context.coordinator.lastAppliedContentsRect
                     let now = CACurrentMediaTime()
                     let lastUpdate = context.coordinator.lastContentsRectUpdateTime
-                    let isContinuousViewportInteraction = lastUpdate > 0 && (now - lastUpdate) < 0.08
+                    // A second step before the recenter finishes should follow
+                    // input immediately, including any markers already moving.
+                    let isContinuousViewportInteraction = lastUpdate > 0 && (now - lastUpdate) < 0.22
+                    if isContinuousViewportInteraction {
+                        nsView.waveformMaskLayer.removeAnimation(forKey: "viewportRecenter")
+                        nsView.markerContainerLayer.removeAnimation(forKey: "viewportRecenterMarkers")
+                    }
                     if oldRect != .null {
                         let deltaX = abs(newContentsRect.origin.x - oldRect.origin.x)
                         let deltaWidth = abs(newContentsRect.width - oldRect.width)

@@ -8,16 +8,15 @@ struct WaveformView: View {
     @Environment(\.timecodeFrameRate) private var timecodeFrameRate
     let sourceSessionID: UUID
     let samples: [Double]
-    let zoomLevel: Double
+    let viewport: TimelineZoomState
+    let onViewportChange: () -> Void
     let renderBuckets: [Double]
     let startSeconds: Double
-    let visualPlayheadSeconds: Double
+    let playhead: ClipPlayhead
     let playheadJumpFromSeconds: Double
     let playheadJumpAnimationToken: Int
     let endSeconds: Double
     let totalDurationSeconds: Double
-    let visibleStartSeconds: Double
-    let visibleEndSeconds: Double
     let captureMarkers: [CaptureTimelineMarker]
     let suggestedMarkers: [SmartMarkerSuggestion]
     let highlightedMarkerID: UUID?
@@ -51,11 +50,14 @@ struct WaveformView: View {
     @State private var isPlayheadCaptureFlashing = false
 
     var body: some View {
+        let range = viewport.visibleRange(for: totalDurationSeconds)
+        let visibleStartSeconds = range.lowerBound
+        let visibleEndSeconds = range.upperBound
         WaveformRasterLayerView(
             player: player,
             sourceSessionID: sourceSessionID,
             samples: samples,
-            zoomLevel: zoomLevel,
+            zoomLevel: viewport.level,
             renderBuckets: renderBuckets,
             clipStartSeconds: startSeconds,
             clipEndSeconds: endSeconds,
@@ -65,7 +67,7 @@ struct WaveformView: View {
             timecodeDisplayStyle: timecodeDisplayStyle,
             timecodeFrameRate: timecodeFrameRate,
             isDarkAppearance: colorScheme == .dark,
-            playheadSeconds: visualPlayheadSeconds,
+            playheadSeconds: playhead.displayedVisualSeconds,
             playheadJumpFromSeconds: playheadJumpFromSeconds,
             playheadJumpAnimationToken: playheadJumpAnimationToken,
             isPlayheadCaptureFlashing: isPlayheadCaptureFlashing,
@@ -149,6 +151,7 @@ struct WaveformView: View {
                 .padding(.bottom, 4)
                 .allowsHitTesting(false)
         }
+        .onChange(of: range) { onViewportChange() }
         .task(id: captureFrameFlashToken) {
             guard captureFrameFlashToken > 0 else { return }
             withAnimation(.easeOut(duration: 0.08)) {

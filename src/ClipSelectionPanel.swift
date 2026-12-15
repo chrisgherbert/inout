@@ -32,14 +32,12 @@ struct ClipSelectionPanel: View, Equatable {
     let thumbnailStripSourceEndSeconds: Double
     let thumbnailStripSourceVisibleDurationSeconds: Double
     let allowedTimelineZoomLevels: [Double]
-    let timelineZoom: Double
+    let viewport: TimelineZoomState
+    let onViewportChange: () -> Void
     let totalDurationSeconds: Double
-    let visibleStartSeconds: Double
-    let visibleEndSeconds: Double
-    let playheadVisualSeconds: Double
+    let playhead: ClipPlayhead
     let playheadJumpFromSeconds: Double
     let playheadJumpAnimationToken: Int
-    let playheadSeconds: Double
     let playheadCopyFlash: Bool
     let captureMarkers: [CaptureTimelineMarker]
     let suggestedMarkers: [SmartMarkerSuggestion]
@@ -86,14 +84,11 @@ struct ClipSelectionPanel: View, Equatable {
         abs(lhs.thumbnailStripSourceEndSeconds - rhs.thumbnailStripSourceEndSeconds) < 0.0001 &&
         abs(lhs.thumbnailStripSourceVisibleDurationSeconds - rhs.thumbnailStripSourceVisibleDurationSeconds) < 0.0001 &&
         lhs.allowedTimelineZoomLevels == rhs.allowedTimelineZoomLevels &&
-        abs(lhs.timelineZoom - rhs.timelineZoom) < 0.0001 &&
+        lhs.viewport === rhs.viewport &&
         abs(lhs.totalDurationSeconds - rhs.totalDurationSeconds) < 0.0001 &&
-        abs(lhs.visibleStartSeconds - rhs.visibleStartSeconds) < 0.0001 &&
-        abs(lhs.visibleEndSeconds - rhs.visibleEndSeconds) < 0.0001 &&
-        abs(lhs.playheadVisualSeconds - rhs.playheadVisualSeconds) < 0.0001 &&
+        lhs.playhead === rhs.playhead &&
         abs(lhs.playheadJumpFromSeconds - rhs.playheadJumpFromSeconds) < 0.0001 &&
         lhs.playheadJumpAnimationToken == rhs.playheadJumpAnimationToken &&
-        abs(lhs.playheadSeconds - rhs.playheadSeconds) < 0.0001 &&
         lhs.playheadCopyFlash == rhs.playheadCopyFlash &&
         lhs.captureMarkers == rhs.captureMarkers &&
         lhs.suggestedMarkers == rhs.suggestedMarkers &&
@@ -159,16 +154,15 @@ struct ClipSelectionPanel: View, Equatable {
                         player: player,
                         sourceSessionID: sourceSessionID,
                         samples: waveformSamples,
-                        zoomLevel: timelineZoom,
+                        viewport: viewport,
+                        onViewportChange: onViewportChange,
                         renderBuckets: allowedTimelineZoomLevels,
                         startSeconds: clipStartSeconds,
-                        visualPlayheadSeconds: playheadVisualSeconds,
+                        playhead: playhead,
                         playheadJumpFromSeconds: playheadJumpFromSeconds,
                         playheadJumpAnimationToken: playheadJumpAnimationToken,
                         endSeconds: clipEndSeconds,
                         totalDurationSeconds: totalDurationSeconds,
-                        visibleStartSeconds: visibleStartSeconds,
-                        visibleEndSeconds: visibleEndSeconds,
                         captureMarkers: captureMarkers,
                         suggestedMarkers: suggestedMarkers,
                         highlightedMarkerID: highlightedMarkerID,
@@ -235,7 +229,7 @@ struct ClipSelectionPanel: View, Equatable {
                             .font(.system(.body, design: .monospaced))
                             .frame(width: 140)
                             .onSubmit { onCommitClipStartText() }
-                        Button(action: { onSetStart(playheadSeconds) }) {
+                        Button(action: { onSetStart(playhead.displayedSeconds) }) {
                             setBoundaryButtonLabel("Set In", shortcut: "I")
                         }
                         .buttonStyle(.bordered)
@@ -256,7 +250,7 @@ struct ClipSelectionPanel: View, Equatable {
                             .font(.system(.body, design: .monospaced))
                             .frame(width: 140)
                             .onSubmit { onCommitClipEndText() }
-                        Button(action: { onSetEnd(playheadSeconds) }) {
+                        Button(action: { onSetEnd(playhead.displayedSeconds) }) {
                             setBoundaryButtonLabel("Set Out", shortcut: "O")
                         }
                         .buttonStyle(.bordered)
@@ -281,7 +275,7 @@ struct ClipSelectionPanel: View, Equatable {
                             .textFieldStyle(.roundedBorder)
                             .font(.system(.body, design: .monospaced))
                             .onSubmit { onCommitClipStartText() }
-                        Button(action: { onSetStart(playheadSeconds) }) {
+                        Button(action: { onSetStart(playhead.displayedSeconds) }) {
                             setBoundaryButtonLabel("Set In", shortcut: "I")
                         }
                         .buttonStyle(.bordered)
@@ -297,7 +291,7 @@ struct ClipSelectionPanel: View, Equatable {
                             .textFieldStyle(.roundedBorder)
                             .font(.system(.body, design: .monospaced))
                             .onSubmit { onCommitClipEndText() }
-                        Button(action: { onSetEnd(playheadSeconds) }) {
+                        Button(action: { onSetEnd(playhead.displayedSeconds) }) {
                             setBoundaryButtonLabel("Set Out", shortcut: "O")
                         }
                         .buttonStyle(.bordered)

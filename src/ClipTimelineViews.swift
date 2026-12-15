@@ -5,6 +5,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import SwiftUI
+import Observation
 import Combine
 import UserNotifications
 
@@ -67,8 +68,40 @@ final class ClipWindowEventRouter: NSObject {
     }
 }
 
+// Read these values in the moving parts of the timeline so each player tick
+// doesn't invalidate the entire clip workspace.
+@MainActor
+@Observable
+final class ClipPlayhead {
+    var seconds: Double = 0
+    var visualSeconds: Double = 0
+    var dragSeconds: Double?
+
+    var displayedSeconds: Double { dragSeconds ?? seconds }
+    var displayedVisualSeconds: Double { dragSeconds ?? visualSeconds }
+}
+
+@MainActor
+@Observable
+final class TimelineZoomState {
+    var level: Double = 1
+    var startSeconds: Double = 0
+
+    func windowDuration(for duration: Double) -> Double {
+        max(0.25, duration / max(1, level))
+    }
+
+    func visibleRange(for duration: Double) -> ClosedRange<Double> {
+        let window = windowDuration(for: duration)
+        let start = level <= 1 ? 0 : min(max(0, startSeconds), max(0, duration - window))
+        return start...min(duration, start + window)
+    }
+}
+
 @MainActor
 private final class ClipToolRuntimeState: ObservableObject {
+    let zoom = TimelineZoomState()
+    let playhead = ClipPlayhead()
     let transcriptPlaybackPresentation = ClipTranscriptPlaybackPresentation()
     let audioMeterPresentation = AudioMeterPresentation()
     var waveformTask: Task<Void, Never>?
@@ -412,7 +445,7 @@ struct ClipToolView: View {
     @StateObject private var runtime = ClipToolRuntimeState()
     @StateObject private var smartMarkers = SmartMarkerPresentationModel()
     @State private var player = AVPlayer()
-    @State private var playheadSeconds: Double = 0
+    @State private var isPlayerPlaying = false
     @State private var playerDurationSeconds: Double = 0
     @State private var waveformSamples: [Double] = []
     @State private var isWaveformLoading = false
@@ -427,15 +460,19 @@ struct ClipToolView: View {
     @State private var thumbnailStripSourceVisibleDurationSeconds: Double = 0
     @State private var thumbnailStripSourceViewportWidth: CGFloat = 0
     @State private var timelineInteractiveWidth: CGFloat = 1
-    @State private var timelineZoom: Double = 1.0
-    @State private var viewportStartSeconds: Double = 0
+    private var timelineZoom: Double {
+        get { runtime.zoom.level }
+        nonmutating set { runtime.zoom.level = newValue }
+    }
+    private var viewportStartSeconds: Double {
+        get { runtime.zoom.startSeconds }
+        nonmutating set { runtime.zoom.startSeconds = newValue }
+    }
     @State private var isOptionKeyPressed = false
-    @State private var playheadVisualSeconds: Double = 0
     @State private var playheadJumpAnimationToken: Int = 0
     @State private var playheadJumpFromSeconds: Double = 0
     @State private var isPlayheadDragActive = false
     @State private var playheadCopyFlash = false
-    @State private var dragVisualPlayheadSeconds: Double?
     @State private var isClipBoundaryDragActive = false
     @State private var activeClipBoundaryDragKind: ClipBoundaryDragKind?
     @State private var pendingClipStartSeconds: Double = 0
@@ -1323,7 +1360,7 @@ struct ClipToolView: View {
             mediaDuration: timecodeMediaDuration
         )
         runtime.transcriptPlaybackPresentation.configure(
-            displayRows: displayRows, at: displayedPlayheadSeconds
+            displayRows: displayRows, at: runtime.playhead.displayedSeconds
         )
     }
 
@@ -1487,7 +1524,7 @@ struct ClipToolView: View {
     }
 
     private var zoomedWindowDuration: Double {
-        max(0.25, totalDurationSeconds / max(1.0, timelineZoom))
+        runtime.zoom.windowDuration(for: totalDurationSeconds)
     }
 
     private var deadZonePaddingSeconds: Double {
@@ -1837,14 +1874,11 @@ struct ClipToolView: View {
     }
 
     private var visibleStartSeconds: Double {
-        if timelineZoom <= 1 {
-            return 0
-        }
-        return clampedViewportStart(viewportStartSeconds)
+        runtime.zoom.visibleRange(for: totalDurationSeconds).lowerBound
     }
 
     private var visibleEndSeconds: Double {
-        min(totalDurationSeconds, visibleStartSeconds + zoomedWindowDuration)
+        runtime.zoom.visibleRange(for: totalDurationSeconds).upperBound
     }
 
     private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
@@ -2207,12 +2241,19 @@ struct ClipToolView: View {
         return clampedPlayerHeight(raw)
     }
 
-    private var displayedPlayheadSeconds: Double {
-        dragVisualPlayheadSeconds ?? playheadSeconds
+    private var playheadSeconds: Double {
+        get { runtime.playhead.seconds }
+        nonmutating set { runtime.playhead.seconds = newValue }
     }
 
-    private var displayedVisualPlayheadSeconds: Double {
-        dragVisualPlayheadSeconds ?? playheadVisualSeconds
+    private var playheadVisualSeconds: Double {
+        get { runtime.playhead.visualSeconds }
+        nonmutating set { runtime.playhead.visualSeconds = newValue }
+    }
+
+    private var dragVisualPlayheadSeconds: Double? {
+        get { runtime.playhead.dragSeconds }
+        nonmutating set { runtime.playhead.dragSeconds = newValue }
     }
 
     private var canShowClipTranscriptSidebar: Bool {
@@ -2377,7 +2418,7 @@ struct ClipToolView: View {
                 audioMeterClipStartSeconds: displayedClipStartSeconds,
                 audioMeterClipEndSeconds: displayedClipEndSeconds,
                 transcriptPlaybackPresentation: runtime.transcriptPlaybackPresentation,
-                isPlaying: player.rate != 0,
+                isPlaying: isPlayerPlaying,
                 isScrubbing: isPlayheadDragActive,
                 isOptionKeyPressed: isOptionKeyPressed,
                 reduceTransparency: reduceTransparency,
@@ -2559,11 +2600,11 @@ struct ClipToolView: View {
                 hasVideoTrack: sourcePresentation.hasVideoTrack,
                 hasAudioTrack: sourcePresentation.hasAudioTrack,
                 showsAudioMeters: showsAudioMeters,
-                playheadSeconds: displayedPlayheadSeconds,
+                playhead: runtime.playhead,
                 totalDurationSeconds: max(playerDurationSeconds, sourcePresentation.sourceDurationSeconds),
                 playheadCopyFlash: playheadCopyFlash,
                 timelineZoomLevels: allowedTimelineZoomLevels,
-                timelineZoomIndex: timelineZoomIndex,
+                zoom: runtime.zoom,
                 canSuggestMarkers: (
                     !sourcePresentation.transcriptSegments.isEmpty ||
                     model.canGenerateTranscript
@@ -2581,7 +2622,7 @@ struct ClipToolView: View {
                     showsAudioMeters.toggle()
                 },
                 onCaptureFrame: {
-                    model.captureFrame(at: displayedPlayheadSeconds)
+                    model.captureFrame(at: runtime.playhead.displayedSeconds)
                 },
                 onSuggestMarkers: {
                     isSmartMarkerSetupPresented = true
@@ -2592,10 +2633,7 @@ struct ClipToolView: View {
                 onZoomIn: {
                     setTimelineZoomIndex(min(allowedTimelineZoomLevels.count - 1, timelineZoomIndex + 1))
                 },
-                timelineZoomIndexBinding: Binding(
-                    get: { Double(timelineZoomIndex) },
-                    set: { setTimelineZoomIndex(Int($0.rounded())) }
-                )
+                setZoomIndex: setTimelineZoomIndex
             )
             .equatable()
         }
@@ -2617,14 +2655,9 @@ struct ClipToolView: View {
     private var timelineControlsSection: some View {
         ClipTimelineControlsPanel(
             reduceTransparency: reduceTransparency,
-            allowedTimelineZoomLevels: allowedTimelineZoomLevels,
-            timelineZoomIndex: timelineZoomIndex,
-            setTimelineZoomIndex: setTimelineZoomIndex,
-            timelineZoom: timelineZoom,
+            viewport: runtime.zoom,
             totalDurationSeconds: totalDurationSeconds,
-            visibleStartSeconds: visibleStartSeconds,
-            visibleEndSeconds: visibleEndSeconds,
-            playheadSeconds: playheadSeconds,
+            playhead: runtime.playhead,
             clipStartSeconds: clip.clipStartSeconds,
             clipEndSeconds: clip.clipEndSeconds,
             captureMarkers: clip.captureTimelineMarkers
@@ -2665,14 +2698,12 @@ struct ClipToolView: View {
             thumbnailStripSourceEndSeconds: thumbnailStripSourceEndSeconds,
             thumbnailStripSourceVisibleDurationSeconds: thumbnailStripSourceVisibleDurationSeconds,
             allowedTimelineZoomLevels: allowedTimelineZoomLevels,
-            timelineZoom: timelineZoom,
+            viewport: runtime.zoom,
+            onViewportChange: { scheduleThumbnailStripGeneration() },
             totalDurationSeconds: totalDurationSeconds,
-            visibleStartSeconds: visibleStartSeconds,
-            visibleEndSeconds: visibleEndSeconds,
-            playheadVisualSeconds: displayedVisualPlayheadSeconds,
+            playhead: runtime.playhead,
             playheadJumpFromSeconds: playheadJumpFromSeconds,
             playheadJumpAnimationToken: playheadJumpAnimationToken,
-            playheadSeconds: displayedPlayheadSeconds,
             playheadCopyFlash: playheadCopyFlash,
             captureMarkers: clip.captureTimelineMarkers,
             suggestedMarkers: smartMarkers.timelineSuggestions,
@@ -3003,7 +3034,7 @@ struct ClipToolView: View {
             registerWindowInputIfNeeded()
             scheduleThumbnailStripGeneration(immediate: true)
             if shouldDriveClipTranscriptSidebarTime {
-                syncClipTranscriptSidebarTimeIfNeeded(displayedPlayheadSeconds, force: true)
+                syncClipTranscriptSidebarTimeIfNeeded(runtime.playhead.displayedSeconds, force: true)
             }
             registerBenchmarkDriverIfNeeded()
         }
@@ -3013,6 +3044,12 @@ struct ClipToolView: View {
             loadPlayerItem()
             scheduleThumbnailStripGeneration(immediate: true)
             registerBenchmarkDriverIfNeeded()
+        }
+        // The sidebar and audio meters need play/pause transitions, not every time tick.
+        .onReceive(player.publisher(for: \.rate).map { $0 != 0 }.removeDuplicates().receive(on: DispatchQueue.main)) { playing in
+            if isPlayerPlaying != playing {
+                isPlayerPlaying = playing
+            }
         }
         .onReceive(sourcePresentation.transcript.$segments) { segments in
             refreshClipTranscriptLookup(segments)
@@ -3059,12 +3096,12 @@ struct ClipToolView: View {
             }
             .onChange(of: isPlayheadDragActive) { active in
                 if shouldDriveClipTranscriptSidebarTime, !active {
-                    syncClipTranscriptSidebarTimeIfNeeded(displayedPlayheadSeconds, force: true)
+                    syncClipTranscriptSidebarTimeIfNeeded(runtime.playhead.displayedSeconds, force: true)
                 }
             }
             .onChange(of: storedTranscriptSidebarVisible) { isVisible in
                 if isVisible && sourcePresentation.hasAudioTrack {
-                    syncClipTranscriptSidebarTimeIfNeeded(displayedPlayheadSeconds, force: true)
+                    syncClipTranscriptSidebarTimeIfNeeded(runtime.playhead.displayedSeconds, force: true)
                 }
             }
             .onChange(of: model.selectedClipFormat) { format in
@@ -3078,12 +3115,6 @@ struct ClipToolView: View {
             }
             .onChange(of: isWaveformLoading) { _ in
                 registerBenchmarkDriverIfNeeded()
-            }
-            .onChange(of: visibleStartSeconds) { _ in
-                scheduleThumbnailStripGeneration()
-            }
-            .onChange(of: visibleEndSeconds) { _ in
-                scheduleThumbnailStripGeneration()
             }
             .onChange(of: sourcePresentation.hasVideoTrack) { _ in
                 scheduleThumbnailStripGeneration(immediate: true)
