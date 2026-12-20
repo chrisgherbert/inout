@@ -89,8 +89,132 @@ struct SegmentTimelineView: View {
 struct InlinePlayerView: NSViewRepresentable {
     let player: AVPlayer
 
+    @MainActor
+    final class Coordinator: NSObject, @MainActor AVPlayerViewDelegate {
+        private weak var hiddenPanel: NSView?
+        private weak var fullscreenWindow: NSWindow?
+        private var previouslyAcceptedMouseMoves = false
+        private var hidCursor = false
+        private var monitor: Any?
+        private var hideTimer: Timer?
+        private let idleDelay: TimeInterval = 3
+
+        func playerViewDidEnterFullScreen(_ playerView: AVPlayerView) {
+            stopTracking()
+            // AVKit presents the video in a separate window. The AVPlayerView
+            // remains attached to the editor, even during fullscreen playback.
+            guard let window = NSApp.keyWindow, window !== playerView.window else { return }
+            fullscreenWindow = window
+            previouslyAcceptedMouseMoves = window.acceptsMouseMovedEvents
+            window.acceptsMouseMovedEvents = true
+            for name in [NSWindow.didResignKeyNotification, NSWindow.didBecomeKeyNotification] {
+                NotificationCenter.default.addObserver(self, selector: #selector(focusChanged(_:)),
+                                                       name: name, object: window)
+            }
+            monitor = NSEvent.addLocalMonitorForEvents(
+                matching: [.mouseMoved, .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+                           .rightMouseDown, .rightMouseUp, .scrollWheel, .keyDown]
+            ) { [weak self] event in
+                if let self, let window = self.fullscreenWindow, event.window === window {
+                    self.showControls()
+                }
+                return event
+            }
+            showControls()
+        }
+
+        @objc private func focusChanged(_ notification: Notification) {
+            if notification.name == NSWindow.didBecomeKeyNotification {
+                showControls()
+            } else {
+                hideTimer?.invalidate()
+                hideTimer = nil
+                restoreControls()
+            }
+        }
+
+        private func restoreControls() {
+            hiddenPanel?.isHidden = false
+            hiddenPanel = nil
+            if hidCursor {
+                NSCursor.setHiddenUntilMouseMoves(false)
+                hidCursor = false
+            }
+        }
+
+        private func showControls() {
+            restoreControls()
+            if let hideTimer {
+                hideTimer.fireDate = Date(timeIntervalSinceNow: idleDelay)
+            } else {
+                hideTimer = Timer.scheduledTimer(timeInterval: idleDelay, target: self,
+                                                 selector: #selector(hideControls), userInfo: nil, repeats: false)
+            }
+        }
+
+        @objc private func hideControls() {
+            hideTimer = nil
+            guard NSEvent.pressedMouseButtons == 0 else {
+                showControls()
+                return
+            }
+            guard let window = fullscreenWindow, window.isKeyWindow,
+                  let root = window.contentView, let panel = playbackPanel(in: root) else { return }
+            if !panel.isHidden {
+                hiddenPanel = panel
+                panel.isHidden = true
+            }
+            // Leave the pointer visible if it is on a different display.
+            if window.frame.contains(NSEvent.mouseLocation) {
+                NSCursor.setHiddenUntilMouseMoves(true)
+                hidCursor = true
+            }
+        }
+
+        // Switching controlsStyle to .none can leave the glass backdrop behind.
+        // Find the floating panel by its scrubber and buttons, without relying
+        // on private AVKit class names or hiding the full-size video surface.
+        private func playbackPanel(in root: NSView) -> NSView? {
+            func findSlider(in view: NSView) -> NSView? {
+                if view is NSSlider { return view }
+                for child in view.subviews {
+                    if let slider = findSlider(in: child) { return slider }
+                }
+                return nil
+            }
+            func hasButton(_ view: NSView) -> Bool {
+                view is NSButton || view.subviews.contains(where: hasButton)
+            }
+            var candidate = findSlider(in: root)?.superview
+            var panel: NSView?
+            while let view = candidate, view !== root, view.bounds.height < root.bounds.height / 2 {
+                if hasButton(view) { panel = view }
+                candidate = view.superview
+            }
+            return panel
+        }
+
+        func playerViewWillExitFullScreen(_ playerView: AVPlayerView) {
+            stopTracking()
+        }
+
+        func stopTracking() {
+            NotificationCenter.default.removeObserver(self)
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+            hideTimer?.invalidate()
+            hideTimer = nil
+            fullscreenWindow?.acceptsMouseMovedEvents = previouslyAcceptedMouseMoves
+            fullscreenWindow = nil
+            restoreControls()
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
+        view.delegate = context.coordinator
         view.controlsStyle = .floating
         view.showsFullScreenToggleButton = true
         view.allowsPictureInPicturePlayback = true
@@ -100,6 +224,11 @@ struct InlinePlayerView: NSViewRepresentable {
         view.videoGravity = .resizeAspect
         view.player = player
         return view
+    }
+
+    static func dismantleNSView(_ nsView: AVPlayerView, coordinator: Coordinator) {
+        coordinator.stopTracking()
+        nsView.delegate = nil
     }
 
     func updateNSView(_ nsView: AVPlayerView, context: Context) {
