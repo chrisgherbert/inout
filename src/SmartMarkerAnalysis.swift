@@ -519,6 +519,7 @@ struct SmartMarkerAnalysisInput: Sendable {
     let scopeEnd: Double
     let totalDuration: Double
     let waveformSamples: [Double]
+    let quietThreshold: Double
 }
 
 enum SmartMarkerAnalysisError: LocalizedError {
@@ -580,7 +581,10 @@ struct SmartMarkerAnalyzer {
             scopeStart: scopeStart,
             scopeEnd: scopeEnd,
             totalDuration: totalDuration,
-            waveformSamples: waveformSamples
+            waveformSamples: waveformSamples,
+            // Pause detection stays relative to the file even though the
+            // timeline now displays absolute sample peaks.
+            quietThreshold: (waveformSamples.max() ?? 0) * 0.08
         )
     }
 
@@ -782,6 +786,7 @@ struct SmartMarkerAnalyzer {
                     resolvedSeconds = quietPoint(
                         near: rawSeconds,
                         samples: input.waveformSamples,
+                        threshold: input.quietThreshold,
                         duration: input.totalDuration
                     ) ?? rawSeconds
                 } else {
@@ -1165,6 +1170,7 @@ struct SmartMarkerAnalyzer {
     private static func quietPoint(
         near seconds: Double,
         samples: [Double],
+        threshold: Double,
         duration: Double
     ) -> Double? {
         guard samples.count > 2, duration > 0 else { return nil }
@@ -1181,7 +1187,7 @@ struct SmartMarkerAnalyzer {
             bestAmplitude = samples[index]
             bestIndex = index
         }
-        guard bestAmplitude <= 0.08 else { return nil }
+        guard bestAmplitude <= threshold else { return nil }
         return Double(bestIndex) / samplesPerSecond
     }
 

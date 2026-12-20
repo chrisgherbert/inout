@@ -4,6 +4,7 @@ import AVFoundation
 import CoreMedia
 import CoreVideo
 import Foundation
+import InOutCore
 import SwiftUI
 import Observation
 import Combine
@@ -826,9 +827,14 @@ struct ClipToolView: View {
         runtime.waveformGenerationController = nil
         runtime.waveformGenerationID = nil
 
-        // Keep long timelines detailed when zoomed in: higher bucket density than real-time display rate.
-        let targetSampleCount = Int(min(240_000, max(12_000, sourcePresentation.sourceDurationSeconds * 120.0)))
         let durationSeconds = sourcePresentation.sourceDurationSeconds
+        let rate = sourcePresentation.sourceInfo?.sampleRateHz ?? 0
+        let sampleRate = rate.isFinite && rate >= 1 ? Int(rate.rounded()) : 48_000
+        let channels = sourcePresentation.sourceInfo?.channels ?? 0
+        // Short clips need at most one bucket per frame. Bound long recordings
+        // independently of their sample rate and channel count.
+        let targetSampleCount = Int(min(240_000, max(12_000, durationSeconds * 120),
+                                        ceil(durationSeconds * Double(sampleRate))))
 
         if let cachedSamples = model.waveformSamplesFromCache(for: url, sampleCount: targetSampleCount), !cachedSamples.isEmpty {
             waveformSamples = cachedSamples
@@ -845,8 +851,12 @@ struct ClipToolView: View {
         runtime.waveformGenerationID = generationID
         runtime.waveformTask = Task.detached(priority: .userInitiated) {
             let samples = await withTaskCancellationHandler {
-                generateWaveformSamples(
+                guard let ffmpeg = ToolDiscoveryUtilities.findExecutable(named: "ffmpeg") else { return [Double]() }
+                return generateWaveformSamples(
                     for: url,
+                    ffmpegURL: ffmpeg,
+                    sampleRate: sampleRate,
+                    channelCount: channels > 0 ? channels : 2,
                     durationSeconds: durationSeconds,
                     sampleCount: targetSampleCount,
                     controller: controller
