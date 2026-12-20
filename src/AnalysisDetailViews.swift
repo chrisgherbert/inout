@@ -92,7 +92,7 @@ struct InlinePlayerView: NSViewRepresentable {
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
         view.controlsStyle = .floating
-        view.showsFullScreenToggleButton = false
+        view.showsFullScreenToggleButton = true
         view.allowsPictureInPicturePlayback = true
         view.updatesNowPlayingInfoCenter = false
         view.allowsVideoFrameAnalysis = false
